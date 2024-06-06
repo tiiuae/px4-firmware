@@ -539,8 +539,11 @@ public:
 	void set_signing_key_dirty() { _signing_key_dirty.store(true); }
 	void check_signing_key_dirty();
 
+	int set_stream_interval(MavlinkStream *stream, int interval);
 
 private:
+	MavlinkStreamPoll	_stream_poller;
+
 	MavlinkReceiver 	_receiver;
 
 	MavlinkSignControl	_sign_control{};
