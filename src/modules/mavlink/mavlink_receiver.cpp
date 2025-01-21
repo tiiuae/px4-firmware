@@ -2227,6 +2227,11 @@ MavlinkReceiver::handle_message_tunnel(mavlink_message_t *msg)
 		return;
 	}
 
+	if (mavlink_tunnel.target_system != _mavlink->get_system_id()) {
+		// Skip messages not targeted to this system
+		return;
+	}
+
 	mavlink_tunnel_s tunnel{};
 
 	tunnel.timestamp = hrt_absolute_time();
