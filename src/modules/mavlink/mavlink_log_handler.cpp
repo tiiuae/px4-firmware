@@ -60,9 +60,6 @@ static bool targeted_at_us(uint8_t target_system, uint8_t target_component)
 MavlinkLogHandler::MavlinkLogHandler(Mavlink &mavlink)
 	: _mavlink(mavlink)
 {
-	if (_mavlink.is_crit_act_enabled()) {
-		_crit_action.enable(true);
-	}
 }
 
 MavlinkLogHandler::~MavlinkLogHandler()
@@ -282,6 +279,11 @@ void MavlinkLogHandler::handle_log_request_list(const mavlink_message_t *msg)
 
 	if (!targeted_at_us(request.target_system, request.target_component)) {
 		return;
+	}
+
+	// Check if CriticalActivity support is enabled
+	if (_mavlink.is_crit_act_enabled()) {
+		_crit_action.enable(true);
 	}
 
 	if (!create_log_list_file()) {
