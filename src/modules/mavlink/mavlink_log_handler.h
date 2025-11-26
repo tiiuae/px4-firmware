@@ -68,6 +68,11 @@ public:
 	 */
 	void close_files();
 
+	/**
+	 *  Stop any ongoing activity and calls close_files()
+	 */
+	void stop();
+
 private:
 	struct LogEntry {
 		uint16_t id{0xffff};
