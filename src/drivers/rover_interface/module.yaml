@@ -31,6 +31,10 @@ parameters:
       RI_MAN_SPD_SC:
         description:
           short: Rover interface manual control speed scale
+          long: >-
+            Maximum wheel speed used to scale throttle and steering in Manual mode only.
+            Acro, Stabilized, Position and autonomous modes use RO_MAX_THR_SPEED instead.
+            Limited to RO_MAX_THR_SPEED.
         type: float
         unit: m/s
         min: 1.0

@@ -15,4 +15,5 @@ px4_add_module(
 		module.yaml
 	DEPENDS
 		scout_sdk
+		rover_control
 )
