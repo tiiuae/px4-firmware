@@ -1,0 +1,14 @@
+{
+	"mcpServers": {
+		"px4-bench": {
+			"type": "stdio",
+			"command": "bash",
+			"args": [
+				"/home/timo/code/px4-firmware/Tools/px4-bench/run.sh"
+			],
+			"tools": [
+				"*"
+			]
+		}
+	}
+}
