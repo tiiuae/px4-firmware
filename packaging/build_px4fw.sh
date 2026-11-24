@@ -8,6 +8,7 @@ if [ -z "$1" ]; then
     exit 1
 else
     export SIGNING_TOOL=${SIGNING_TOOL:-Tools/saluki-sec-scripts/ed25519_sign.py}
+    build_status=0
 
     # go through all given arguments and build them
     for arg in "$@"; do
@@ -46,13 +47,19 @@ else
 
         signing_args=${SIGNING_ARGS:-$default_signing_args}
 
-        # Remove old build output
-        rm -Rf build/${arg}
+        # Remove old build output, unless an incremental build was requested
+        if [ "${PX4_INCREMENTAL:-0}" != "1" ]; then
+            rm -Rf build/${arg}
+        fi
         # Build
-        SIGNING_ARGS=${signing_args} make -j$((`nproc`+1)) ${arg}
+        if ! SIGNING_ARGS=${signing_args} make -j$((`nproc`+1)) ${arg}; then
+            echo "BUILD FAILED: ${arg}"
+            build_status=1
+        fi
 
         if [ -n "$signing_args" ]; then
             echo "Signing key: $signing_args"
         fi
     done
+    exit ${build_status}
 fi
