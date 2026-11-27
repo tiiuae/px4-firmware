@@ -37,9 +37,31 @@ extern "C" int board_get_px4_guid_formated(char *buffer, int size)
 #if defined(PRODTEST_LEAK_DIAGNOSTICS)
 #include <nuttx/sched.h>
 #include <malloc.h>
+#include <unistd.h>
 static unsigned diagnostic_samples;
 static unsigned fixture_shell_tasks = 1;
 static bool in_scheduler_callback;
+static struct tcb_s current_task {TCB_FLAG_TTYPE_TASK, "prodtest", 2048};
+static size_t fixture_stack_used = 768;
+static bool fixture_tcb_available = true;
+static unsigned stack_samples;
+static const std::string stack_suffix =
+#ifdef CONFIG_STACK_COLORATION
+	", stack_size_bytes=2048, stack_used_bytes=768, stack_free_bytes=1280";
+#else
+	", stack_monitoring=unavailable";
+#endif
+struct tcb_s *nxsched_get_tcb(pid_t pid)
+{
+	assert(!in_scheduler_callback && pid == getpid());
+	return fixture_tcb_available ? &current_task : nullptr;
+}
+size_t up_check_tcbstack(struct tcb_s *tcb)
+{
+	assert(!in_scheduler_callback && tcb == &current_task);
+	++stack_samples;
+	return fixture_stack_used;
+}
 void nxsched_foreach(nxsched_foreach_t callback, void *arg)
 {
 	++diagnostic_samples;
@@ -100,16 +122,21 @@ int main()
 {
 	char app[] = "prodtest", status[] = "status", extra[] = "extra", ver[] = "ver", exec[] = "exec";
 	char *args[] = {app, status, extra, nullptr};
+#if defined(PRODTEST_LEAK_DIAGNOSTICS)
+	const std::string status_diagnostics = "prodtest status: " + stack_suffix.substr(2) + "\n";
+#else
+	const std::string status_diagnostics;
+#endif
 	assert(prodtest_main(2, args) == 1);
 	assert(output == "sensor_accel    : not published\nsensor_gyro     : not published\n"
-	       "sensor_mag      : not published\nsensor_baro     : not published\n");
+	       "sensor_mag      : not published\nsensor_baro     : not published\n" + status_diagnostics);
 	output.clear();
 	published[0][0] = true;
 	published[1][2] = true;
 	assert(prodtest_main(3, args) == 0);
 	assert(output == "sensor_accel   0: device_id 0x12340000, age    1.500 ms\n"
 	       "sensor_gyro    2: device_id 0x12340002, age    1.500 ms\n"
-	       "sensor_mag      : not published\nsensor_baro     : not published\n");
+	       "sensor_mag      : not published\nsensor_baro     : not published\n" + status_diagnostics);
 	assert(guid_calls == 0);
 #if defined(PRODTEST_LEAK_DIAGNOSTICS)
 	assert(diagnostic_samples == 0); // status must not collect leak diagnostics
@@ -127,7 +154,7 @@ int main()
 	assert(output == identity + "prodtest ver: OK, shell_tasks=1, "
 	       "heap_free_bytes=123456, heap_largest_free_bytes=98765, "
 	       "heap_used_start_bytes=1000, heap_used_end_bytes=1064, "
-	       "heap_used_delta_bytes=64, heap_peak_used_bytes=2000\n");
+	       "heap_used_delta_bytes=64, heap_peak_used_bytes=2000" + stack_suffix + "\n");
 	assert(diagnostic_samples == 1);
 	assert(heap_samples == 2);
 	// Elevated counts remain observations, not a new production verdict.
@@ -155,7 +182,7 @@ int main()
 		output.clear();
 		assert(prodtest_main(2, args) == 0);
 		assert(output.find("heap_used_delta_bytes=" + std::to_string(delta) + ",") != std::string::npos);
-		assert(output.find("heap_peak_used_bytes=2000\n") != std::string::npos);
+		assert(output.find("heap_peak_used_bytes=2000" + stack_suffix + "\n") != std::string::npos);
 	}
 #endif
 
@@ -172,7 +199,7 @@ int main()
 #if defined(PRODTEST_LEAK_DIAGNOSTICS)
 		assert(output.find(", shell_tasks=51,") != std::string::npos);
 		assert(output.find("heap_used_delta_bytes=128,") != std::string::npos);
-		assert(output.find("heap_peak_used_bytes=2000\n") != std::string::npos);
+		assert(output.find("heap_peak_used_bytes=2000" + stack_suffix + "\n") != std::string::npos);
 #else
 		assert(output == "prodtest ver: GUID_READ_FAILED\n");
 #endif
@@ -180,6 +207,23 @@ int main()
 #if defined(PRODTEST_LEAK_DIAGNOSTICS)
 	assert(heap_samples == guid_calls * 2); // Exactly two snapshots on every path.
 	assert(diagnostic_samples == guid_calls);
+#ifdef CONFIG_STACK_COLORATION
+	assert(stack_samples == guid_calls + 2); // Both status outcomes and every ver.
+	// Zero headroom must never wrap to a huge unsigned value.
+	guid_behavior = GuidBehavior::Valid;
+	for (size_t used : {size_t(2048), size_t(2056)}) {
+		fixture_stack_used = used;
+		output.clear();
+		assert(prodtest_main(2, args) == 0);
+		assert(output.find("stack_used_bytes=" + std::to_string(used) + ", stack_free_bytes=0\n") != std::string::npos);
+	}
+	fixture_tcb_available = false;
+	output.clear();
+	assert(prodtest_main(2, args) == 0);
+	assert(output.find(", stack_monitoring=unavailable\n") != std::string::npos);
+#else
+	assert(stack_samples == 0);
+#endif
 #endif
 	puts("status/GUID: sensor text, direct reads, repeatability and API failures passed");
 }

@@ -32,7 +32,8 @@ not establish a measured worst-case time for console/USB delivery.
 
 `prodtest status` retains its existing published-sensor summary, formatting and
 return behavior: zero if any topic instance can be copied, otherwise one. Its
-previous handling of trailing arguments is preserved. Only the exact
+previous handling of trailing arguments is preserved. Development diagnostics
+add a separate stack-summary line after the sensor rows. Only the exact
 `prodtest ver` form is accepted for identity. There is no generic `exec`,
 listener dispatch, new sensor operation, request-ID parsing or JSON wire framing.
 The new protocol and Python JSON runner remain later stages.
@@ -80,7 +81,7 @@ Historical observations, including the round-51 spawn failure and the earlier
 Those board runs used the previous implementation and do not qualify the
 refactored image.
 
-## Optional development leak monitoring
+## Optional development leak and stack monitoring
 
 `CONFIG_PRODTEST_LEAK_DIAGNOSTICS` remains enabled by default on NuttX. Set this in
 `boards/ssrc/salukini/prodtest.px4board` and rebuild to remove its source and output:
@@ -93,7 +94,7 @@ With monitoring enabled, output is of the following form (figures illustrative):
 
 ```text
 PX4GUID: <board-guid>
-prodtest ver: OK, shell_tasks=1, heap_free_bytes=123456, heap_largest_free_bytes=98765, heap_used_start_bytes=60000, heap_used_end_bytes=60000, heap_used_delta_bytes=0, heap_peak_used_bytes=65000
+prodtest ver: OK, shell_tasks=1, heap_free_bytes=123456, heap_largest_free_bytes=98765, heap_used_start_bytes=60000, heap_used_end_bytes=60000, heap_used_delta_bytes=0, heap_peak_used_bytes=65000, stack_size_bytes=2048, stack_used_bytes=768, stack_free_bytes=1280
 ```
 
 The diagnostic suffix is also printed on `GUID_READ_FAILED`.
@@ -107,6 +108,31 @@ The diagnostic suffix is also printed on `GUID_READ_FAILED`.
 | `heap_used_end_bytes` | Allocator-reported used bytes at exit (`uordblks`) |
 | `heap_used_delta_bytes` | Signed exit-minus-entry used bytes; positive, zero or negative |
 | `heap_peak_used_bytes` | Allocator high-water mark since boot, read at exit (`usmblks`) |
+| `stack_size_bytes` | Current `prodtest` task's adjusted allocated stack size (`adj_stack_size`) |
+| `stack_used_bytes` | Estimated maximum stack usage so far, from NuttX stack coloration (`up_check_tcbstack()`) |
+| `stack_free_bytes` | Allocated size minus high-water usage, saturated at zero |
+
+Stack measurements use the same `CONFIG_PRODTEST_LEAK_DIAGNOSTICS` flag. They
+require `CONFIG_STACK_COLORATION=y`, already enabled in the Salukini production
+configuration. Without coloration, or if the current task's TCB cannot be found,
+the output is `stack_monitoring=unavailable` instead of numeric stack fields.
+No additional task is created. The measurement is made in the live command task,
+so it remains available even though the task disappears when the command ends.
+
+For `prodtest status`, the same stack fields are printed on a separate line:
+
+```text
+prodtest status: stack_size_bytes=2048, stack_used_bytes=768, stack_free_bytes=1280
+```
+
+Run both commands with diagnostics enabled, including `status` with real sensor
+publishers. Record the smallest remaining headroom across repeated runs. The
+watermark is an estimate for that invocation so far, not instantaneous free
+stack or a worst-case guarantee. It includes earlier diagnostic calls but
+excludes subsequent diagnostic printing and task exit. Interrupt stacks are
+not measured. Diagnostic overhead can increase usage compared with the disabled
+build. These observations do not impose a new pass/fail threshold or change the
+command's return code. To remove all monitoring, set the existing flag to `n`.
 
 There are exactly two heap snapshots for each accepted `prodtest ver`, including
 read/format failures. Entry is immediately before GUID retrieval; exit is after
@@ -115,7 +141,8 @@ shell enumeration and diagnostic printing. The free/largest-block fields come
 from that same exit snapshot. The diagnostic collector itself adds no explicit
 heap allocation, persistent sample history, background task or polling loop.
 When the option is disabled, both snapshots and all diagnostic output are
-compiled out. `prodtest status` and unsupported commands collect no snapshots.
+compiled out. `prodtest status` and unsupported commands collect no heap snapshots;
+only `status` additionally reports stack usage when diagnostics are enabled.
 
 The current shell is still alive during sampling, so one task is normal for one
 active MAVLink connection; the next invocation can reveal an old surviving
@@ -129,7 +156,8 @@ each invocation. A larger temporary allocation can raise it even if freed before
 the exit snapshot; an earlier larger peak can hide smaller peaks during later
 commands. Entry/exit measurements exclude creation/destruction of the command's
 own task and the surrounding shell connection. These heap statistics also do
-not measure call-stack depth/high-water usage. Use repeated, otherwise identical
+not measure call-stack depth/high-water usage; the separate stack fields do.
+Use repeated, otherwise identical
 runs from a reset board when comparing builds or configurations.
 
 The scheduler callback only counts tasks. Heap sampling and all printing occur
@@ -156,13 +184,16 @@ cmake --build /tmp/prodtest-stage1-build -j 4
 ctest --test-dir /tmp/prodtest-stage1-build --output-on-failure
 ```
 
-The suite now contains five checks. It compiles the actual CLI against controlled
+The suite now contains six checks. It compiles the actual CLI against controlled
 board/topic fixtures, testing exact API buffer sizing, 100 repeated direct GUID
 reads, malformed API results, published/unpublished sensor text and diagnostics
 on/off. Task fixtures verify that pthreads and kernel threads are excluded from
 the shell count. Monitoring tests verify exactly two correctly ordered heap snapshots,
 exit-snapshot values, positive/zero/negative signed deltas, a persistent allocator
 peak, and failure-path reporting without changing return codes. They also
+verify stack size/high-water/headroom on successful and failed GUID reads and
+published/unpublished status paths, zero-headroom saturation, missing TCBs and
+builds with stack coloration disabled. They also
 check each formatted write against the real `LogMessage.msg` text-buffer size,
 so host printf behavior cannot hide target raw-log truncation. The shell regression compiles the real launcher and models the board's
 stdio-only descriptor-cloning policy using Linux spawn file actions; it checks

@@ -17,4 +17,7 @@ HeapSnapshot sample_heap();
 
 // Development-only suffix for the manual ver result. No newline or verdict.
 void print_leak_diagnostics(const HeapSnapshot &entry, const HeapSnapshot &exit);
+
+// Current task's stack high-water usage so far; no newline or verdict.
+void print_stack_diagnostics(const char *separator = ", ");
 }

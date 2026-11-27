@@ -28,7 +28,7 @@ add_test(NAME shell_lifecycle COMMAND shell_lifecycle_test)
 # status_test above still verifies the exact disabled-build output.
 add_executable(status_diagnostics_test status_test.cpp ../leak_diagnostics.cpp)
 target_include_directories(status_diagnostics_test PRIVATE diagnostic_stubs stubs)
-target_compile_definitions(status_diagnostics_test PRIVATE PRODTEST_LEAK_DIAGNOSTICS)
+target_compile_definitions(status_diagnostics_test PRIVATE PRODTEST_LEAK_DIAGNOSTICS CONFIG_STACK_COLORATION=1)
 # PX4_INFO_RAW can route through px4_log_raw(), whose vsnprintf buffer is
 # sizeof(log_message_s::text). Check each write against the real message size.
 set(log_message_definition "${PX4_SOURCE_DIR}/msg/LogMessage.msg")
@@ -41,6 +41,14 @@ endif()
 target_compile_definitions(status_diagnostics_test PRIVATE PRODTEST_TEST_RAW_LOG_BUFFER_SIZE=${CMAKE_MATCH_1})
 target_compile_options(status_diagnostics_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_test(NAME status_diagnostics COMMAND status_diagnostics_test)
+
+# Monitoring still builds and reports unavailable if stack coloration is absent.
+add_executable(status_diagnostics_no_coloration_test status_test.cpp ../leak_diagnostics.cpp)
+target_include_directories(status_diagnostics_no_coloration_test PRIVATE diagnostic_stubs stubs)
+target_compile_definitions(status_diagnostics_no_coloration_test PRIVATE
+	PRODTEST_LEAK_DIAGNOSTICS PRODTEST_TEST_RAW_LOG_BUFFER_SIZE=${CMAKE_MATCH_1})
+target_compile_options(status_diagnostics_no_coloration_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME status_diagnostics_no_coloration COMMAND status_diagnostics_no_coloration_test)
 
 foreach(diagnostics ON OFF)
 	add_test(NAME configuration_diagnostics_${diagnostics}

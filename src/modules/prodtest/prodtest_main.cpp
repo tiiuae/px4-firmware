@@ -90,6 +90,7 @@ int prodtest_main(int argc, char *argv[])
 		PX4_INFO_RAW("prodtest ver: %s", valid ? "OK" : "GUID_READ_FAILED");
 #if defined(PRODTEST_LEAK_DIAGNOSTICS)
 		prodtest::print_leak_diagnostics(heap_entry, heap_exit);
+		prodtest::print_stack_diagnostics();
 #endif
 		PX4_INFO_RAW("\n");
 		return valid ? 0 : 1;
@@ -106,5 +107,10 @@ int prodtest_main(int argc, char *argv[])
 	found += print_instances<sensor_mag_s>(ORB_ID(sensor_mag));
 	found += print_instances<sensor_baro_s>(ORB_ID(sensor_baro));
 
+#if defined(PRODTEST_LEAK_DIAGNOSTICS)
+	PX4_INFO_RAW("prodtest status: ");
+	prodtest::print_stack_diagnostics("");
+	PX4_INFO_RAW("\n");
+#endif
 	return found > 0 ? 0 : 1;
 }
