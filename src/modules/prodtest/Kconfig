@@ -9,7 +9,7 @@ menuconfig MODULES_PRODTEST
 
 # MODULES_ is reserved for module discovery, not module-specific options.
 config PRODTEST_LEAK_DIAGNOSTICS
-	bool "Development shell/heap leak diagnostics"
+	bool "Development shell/heap/stack diagnostics"
 	depends on MODULES_PRODTEST && PLATFORM_NUTTX
 	default y
 	---help---
@@ -17,4 +17,7 @@ config PRODTEST_LEAK_DIAGNOSTICS
 		free bytes, entry/exit used bytes, their signed difference and the
 		allocator's peak used bytes since boot to the manual 'prodtest ver'
 		result line. These are observations, not an automatic leak verdict.
+		Also report current-task stack size, high-water usage and remaining
+		headroom for 'ver' and 'status' when STACK_COLORATION is enabled;
+		otherwise report stack monitoring as unavailable.
 		Disable after development to remove the diagnostic code and output.
