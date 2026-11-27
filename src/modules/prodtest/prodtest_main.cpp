@@ -7,15 +7,21 @@
 /**
  * @file prodtest_main.cpp
  *
- * Minimal production test helper: prints a summary of the published sensor topics.
+ * Production test helper: reads the board GUID and summarizes sensor topics.
  */
+
+#if defined(PRODTEST_LEAK_DIAGNOSTICS)
+#include "leak_diagnostics.hpp"
+#endif
 
 #include <inttypes.h>
 #include <string.h>
 
+#include <px4_platform_common/px4_config.h>
 #include <drivers/drv_hrt.h>
 #include <px4_platform_common/log.h>
 #include <px4_platform_common/module.h>
+#include <px4_platform_common/board_common.h>
 #include <uORB/Subscription.hpp>
 #include <uORB/topics/sensor_accel.h>
 #include <uORB/topics/sensor_baro.h>
@@ -52,16 +58,43 @@ static void usage()
 	PRINT_MODULE_DESCRIPTION(
 		R"DESCR_STR(
 ### Description
-Minimal production test helper. Prints the published sensor topic instances
-(device id and age of the latest sample). Use 'listener' for the full data.
+Production test helper. Reads the PX4 GUID directly and prints published
+sensor topic instances (device id and age of the latest sample).
 )DESCR_STR");
 
 	PRINT_MODULE_USAGE_NAME("prodtest", "system");
 	PRINT_MODULE_USAGE_COMMAND_DESCR("status", "Print sensor topic summary");
+	PRINT_MODULE_USAGE_COMMAND_DESCR("ver", "Read the PX4 GUID directly from the board API");
 }
 
 int prodtest_main(int argc, char *argv[])
 {
+	if (argc == 2 && strcmp(argv[1], "ver") == 0) {
+#if defined(PRODTEST_LEAK_DIAGNOSTICS)
+		const auto heap_entry = prodtest::sample_heap();
+#endif
+		char guid[PX4_GUID_FORMAT_SIZE] {};
+		const int length = board_get_px4_guid_formated(guid, sizeof(guid));
+		const bool valid = length == PX4_GUID_FORMAT_SIZE - 1
+				   && strnlen(guid, sizeof(guid)) == PX4_GUID_FORMAT_SIZE - 1;
+
+		if (valid) {
+			PX4_INFO_RAW("PX4GUID: %s\n", guid);
+		}
+
+#if defined(PRODTEST_LEAK_DIAGNOSTICS)
+		// Include GUID output, but exclude the summary/diagnostic reporting.
+		const auto heap_exit = prodtest::sample_heap();
+#endif
+		// Temporary manual result. No child task or child exit status exists.
+		PX4_INFO_RAW("prodtest ver: %s", valid ? "OK" : "GUID_READ_FAILED");
+#if defined(PRODTEST_LEAK_DIAGNOSTICS)
+		prodtest::print_leak_diagnostics(heap_entry, heap_exit);
+#endif
+		PX4_INFO_RAW("\n");
+		return valid ? 0 : 1;
+	}
+
 	if (argc < 2 || strcmp(argv[1], "status") != 0) {
 		usage();
 		return 1;
