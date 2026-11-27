@@ -1,0 +1,3 @@
+# Versions copied from prod-test/requirements.txt.
+pyserial==3.5
+pymavlink==2.4.50
