@@ -3,6 +3,7 @@ project(prodtest_stage1_tests CXX)
 set(CMAKE_CXX_STANDARD 14)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 enable_testing()
+find_package(Threads REQUIRED)
 
 # The production board config is the source of the shell inheritance policy.
 get_filename_component(PX4_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
@@ -57,3 +58,18 @@ foreach(diagnostics ON OFF)
 		-B ${CMAKE_CURRENT_BINARY_DIR}/configuration_${diagnostics}
 		-DDIAGNOSTICS=${diagnostics})
 endforeach()
+
+# Run protocol fixtures with diagnostics both enabled and disabled.
+add_test(NAME protocol COMMAND status_test protocol)
+add_test(NAME protocol_diagnostics COMMAND status_diagnostics_test protocol)
+add_test(NAME protocol_diagnostics_no_coloration COMMAND status_diagnostics_no_coloration_test protocol)
+
+foreach(cli_target status_test status_diagnostics_test status_diagnostics_no_coloration_test)
+	# Use PX4's real atomic API, not the host's richer C++ <atomic> library.
+	target_include_directories(${cli_target} PRIVATE "${PX4_SOURCE_DIR}/platforms/common/include")
+	target_link_libraries(${cli_target} PRIVATE Threads::Threads)
+endforeach()
+
+add_test(NAME protocol_diag_disabled COMMAND status_test diag)
+add_test(NAME protocol_diag_enabled COMMAND status_diagnostics_test diag)
+add_test(NAME protocol_diag_no_coloration COMMAND status_diagnostics_no_coloration_test diag)

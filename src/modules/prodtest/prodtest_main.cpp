@@ -14,10 +14,13 @@
 #include "leak_diagnostics.hpp"
 #endif
 
+#include <stdio.h>
+#include <pthread.h>
 #include <inttypes.h>
 #include <string.h>
 
 #include <px4_platform_common/px4_config.h>
+#include <px4_platform_common/atomic.h>
 #include <drivers/drv_hrt.h>
 #include <px4_platform_common/log.h>
 #include <px4_platform_common/module.h>
@@ -65,18 +68,275 @@ sensor topic instances (device id and age of the latest sample).
 	PRINT_MODULE_USAGE_NAME("prodtest", "system");
 	PRINT_MODULE_USAGE_COMMAND_DESCR("status", "Print sensor topic summary");
 	PRINT_MODULE_USAGE_COMMAND_DESCR("ver", "Read the PX4 GUID directly from the board API");
+	PX4_INFO_RAW("  ver --request-id <hhhh> --timeout-ms <1..4294967295> [--diag]: tagged JSON result\n");
 }
+
+namespace
+{
+// Shared by all command tasks in the flat production image. Never queue work.
+px4::atomic<unsigned> identity_active {0};
+// NuttX tasks can have distinct FILE objects for the same inherited descriptor.
+// Serialize protocol frames across tasks as well as within a stdio stream.
+pthread_mutex_t result_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+class IdentityGuard
+{
+public:
+	IdentityGuard() : acquired(identity_active.fetch_or(1) == 0) {}
+	~IdentityGuard() { if (acquired) { identity_active.store(0); } }
+	const bool acquired;
+};
+
+#if defined(PRODTEST_LEAK_DIAGNOSTICS)
+// Destruction follows result serialization/flush, while ownership is still held.
+// Coloration therefore includes that path, but not subsequent diagnostic output.
+class ProtocolDiagnostics
+{
+public:
+	ProtocolDiagnostics(const char *id, bool enabled) : _id(id), _enabled(enabled)
+	{
+		if (_enabled) { _entry = prodtest::sample_heap(); }
+	}
+
+	~ProtocolDiagnostics()
+	{
+		if (!_enabled) { return; }
+
+		const auto exit = prodtest::sample_heap();
+
+		if (pthread_mutex_lock(&result_mutex) != 0) { return; }
+
+		PX4_INFO_RAW("@PT_DIAG id=%s", _id);
+		prodtest::print_leak_diagnostics(_entry, exit);
+		prodtest::print_stack_diagnostics();
+		PX4_INFO_RAW("\n");
+		fflush(stdout);
+		pthread_mutex_unlock(&result_mutex);
+	}
+
+private:
+	const char *_id;
+	const bool _enabled;
+	prodtest::HeapSnapshot _entry {};
+};
+#endif
+
+bool valid_request_id(const char *id)
+{
+	if (strlen(id) != 4) { return false; }
+
+	for (unsigned i = 0; i < 4; ++i) {
+		if (!((id[i] >= '0' && id[i] <= '9') || (id[i] >= 'a' && id[i] <= 'f'))) { return false; }
+	}
+
+	return true;
+}
+
+bool parse_timeout(const char *text, uint32_t &timeout)
+{
+	uint32_t value = 0;
+
+	if (!*text) { return false; }
+
+	for (const char *p = text; *p; ++p) {
+		if (*p < '0' || *p > '9' || value > (UINT32_MAX - (*p - '0')) / 10) { return false; }
+
+		value = value * 10 + (*p - '0');
+	}
+
+	timeout = value;
+	return value != 0;
+}
+
+// Build directly in one bounded response buffer. No intermediate escaped copy
+// and no shared scratch storage or heap allocation are needed.
+class ResultFrame
+{
+public:
+	bool append(char byte)
+	{
+		if (_length >= sizeof(_data) - 1) { return false; }
+
+		_data[_length++] = byte;
+		_data[_length] = '\0';
+		return true;
+	}
+
+	bool append(const char *text)
+	{
+		while (*text) {
+			if (!append(*text++)) { return false; }
+		}
+
+		return true;
+	}
+
+	bool quoted(const char *text)
+	{
+		if (!text) { return append("null"); }
+
+		if (!append('"')) { return false; }
+
+		for (const unsigned char *p = reinterpret_cast<const unsigned char *>(text); *p; ++p) {
+			if (*p == '"' || *p == '\\') {
+				if (!append('\\') || !append(*p)) { return false; }
+
+			} else if (*p < 0x20 || *p >= 0x7f) {
+				static constexpr char Hex[] = "0123456789abcdef";
+
+				if (!append("\\u00") || !append(Hex[*p >> 4]) || !append(Hex[*p & 15])) { return false; }
+
+			} else if (!append(*p)) { return false; }
+		}
+
+		return append('"');
+	}
+
+	const char *data() const { return _data; }
+
+private:
+	char _data[512] {};
+	size_t _length {0};
+};
+
+int result(const char *id, const char *status, const char *payload, const char *message = nullptr)
+{
+	ResultFrame frame;
+
+	if (!frame.append("@PT_RESULT {\"v\":1,\"id\":") || !frame.quoted(id)
+	    || !frame.append(",\"status\":") || !frame.quoted(status)
+	    || !frame.append(",\"command_exit_code\":null,\"output\":") || !frame.quoted(payload)) { return 1; }
+
+	if (message && (!frame.append(",\"message\":") || !frame.quoted(message))) { return 1; }
+
+	if (!frame.append("}\n")) { return 1; }
+
+	// Bypass the short PX4 raw-log formatting buffer. Flush under the shared
+	// lock so separately buffered streams cannot split concurrent frames.
+	if (pthread_mutex_lock(&result_mutex) != 0) { return 1; }
+
+	const bool written = fprintf(stdout, "%s", frame.data()) >= 0;
+	const bool flushed = fflush(stdout) == 0;
+	pthread_mutex_unlock(&result_mutex);
+	return written && flushed && strcmp(status, "OK") == 0 ? 0 : 1;
+}
+
+// Taking the buffer by array reference preserves its exact size at compile time.
+// Both CLI forms use the same board call and acceptance checks.
+bool read_guid(char (&guid)[PX4_GUID_FORMAT_SIZE])
+{
+	const int length = board_get_px4_guid_formated(guid, sizeof(guid));
+	return length == PX4_GUID_FORMAT_SIZE - 1
+	       && strnlen(guid, sizeof(guid)) == PX4_GUID_FORMAT_SIZE - 1;
+}
+
+int protocol_identity(int argc, char *argv[])
+{
+	const char *id = nullptr;
+	uint32_t timeout_ms = 0;
+	bool seen_id = false;
+	bool seen_timeout = false;
+	bool diag = false;
+	bool malformed = false;
+
+	// Scan all tokens so an otherwise valid, unique ID can correlate an error.
+	for (int i = 2; i < argc; ++i) {
+		if (strcmp(argv[i], "--request-id") == 0) {
+			if (seen_id) { malformed = true; id = nullptr; }
+
+			const bool duplicate = seen_id;
+			seen_id = true;
+
+			if (i + 1 < argc && strncmp(argv[i + 1], "--", 2) != 0) {
+				const char *value = argv[++i];
+
+				if (!duplicate && valid_request_id(value)) { id = value; }
+				else { malformed = true; }
+
+			} else { malformed = true; }
+
+		} else if (strcmp(argv[i], "--timeout-ms") == 0) {
+			if (seen_timeout) { malformed = true; }
+
+			seen_timeout = true;
+
+			if (i + 1 < argc && strncmp(argv[i + 1], "--", 2) != 0) {
+				if (!parse_timeout(argv[++i], timeout_ms)) { malformed = true; }
+
+			} else { malformed = true; }
+
+		} else if (strcmp(argv[i], "--diag") == 0) {
+			if (diag) { malformed = true; }
+
+			diag = true;
+
+		} else { malformed = true; }
+	}
+
+	if (malformed || !id || !seen_timeout) {
+		return result(id, "INVALID_COMMAND", nullptr, "Expected one lowercase hex ID and one positive uint32 timeout in ms.");
+	}
+
+	if (strcmp(argv[1], "ver") != 0) {
+		return result(id, "UNSUPPORTED_COMMAND", nullptr, "Only prodtest ver supports the result protocol.");
+	}
+
+#if !defined(PRODTEST_LEAK_DIAGNOSTICS)
+	if (diag) {
+		return result(id, "INVALID_COMMAND", nullptr, "Diagnostics are disabled in this firmware build.");
+	}
+#endif
+
+	// The operation budget begins after validation, before ownership acquisition.
+	const uint64_t deadline = hrt_absolute_time() + static_cast<uint64_t>(timeout_ms) * 1000;
+	IdentityGuard guard;
+
+	if (!guard.acquired) { return result(id, "BUSY", nullptr, "Another identity operation is active; request was not queued."); }
+
+#if defined(PRODTEST_LEAK_DIAGNOSTICS)
+	ProtocolDiagnostics diagnostics(id, diag);
+#endif
+
+	if (hrt_absolute_time() >= deadline) {
+		return result(id, "EXEC_TIMEOUT", nullptr, "Deadline expired before GUID read; no operation started.");
+	}
+
+	char guid[PX4_GUID_FORMAT_SIZE] {};
+	const bool valid = read_guid(guid);
+	char payload[PX4_GUID_FORMAT_SIZE + 10] {};
+
+	if (valid) { snprintf(payload, sizeof(payload), "PX4GUID: %s\n", guid); }
+
+	// Direct fixed-work API: no child to cancel or resources to reap. This
+	// detects overruns; it cannot preempt the API or guarantee scheduler latency.
+	if (hrt_absolute_time() >= deadline) {
+		return result(id, "EXEC_TIMEOUT", nullptr, "GUID call returned after deadline; no child or cleanup resources remain.");
+	}
+
+	if (!valid) {
+		return result(id, "GUID_READ_FAILED", nullptr, "Board GUID API returned an invalid length or termination.");
+	}
+
+	return result(id, "OK", payload);
+}
+} // namespace
 
 int prodtest_main(int argc, char *argv[])
 {
+	if (argc > 2 && strcmp(argv[1], "status") != 0) {
+		return protocol_identity(argc, argv);
+	}
+
 	if (argc == 2 && strcmp(argv[1], "ver") == 0) {
+		IdentityGuard guard;
+
+		if (!guard.acquired) { PX4_INFO_RAW("prodtest ver: BUSY\n"); return 1; }
+
 #if defined(PRODTEST_LEAK_DIAGNOSTICS)
 		const auto heap_entry = prodtest::sample_heap();
 #endif
 		char guid[PX4_GUID_FORMAT_SIZE] {};
-		const int length = board_get_px4_guid_formated(guid, sizeof(guid));
-		const bool valid = length == PX4_GUID_FORMAT_SIZE - 1
-				   && strnlen(guid, sizeof(guid)) == PX4_GUID_FORMAT_SIZE - 1;
+		const bool valid = read_guid(guid);
 
 		if (valid) {
 			PX4_INFO_RAW("PX4GUID: %s\n", guid);
@@ -86,7 +346,7 @@ int prodtest_main(int argc, char *argv[])
 		// Include GUID output, but exclude the summary/diagnostic reporting.
 		const auto heap_exit = prodtest::sample_heap();
 #endif
-		// Temporary manual result. No child task or child exit status exists.
+		// Legacy manual result. Protocol requests use a separate tagged envelope.
 		PX4_INFO_RAW("prodtest ver: %s", valid ? "OK" : "GUID_READ_FAILED");
 #if defined(PRODTEST_LEAK_DIAGNOSTICS)
 		prodtest::print_leak_diagnostics(heap_entry, heap_exit);

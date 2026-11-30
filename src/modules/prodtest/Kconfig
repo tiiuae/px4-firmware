@@ -19,5 +19,7 @@ config PRODTEST_LEAK_DIAGNOSTICS
 		result line. These are observations, not an automatic leak verdict.
 		Also report current-task stack size, high-water usage and remaining
 		headroom for 'ver' and 'status' when STACK_COLORATION is enabled;
-		otherwise report stack monitoring as unavailable.
+		otherwise report stack monitoring as unavailable. Protocol 'ver'
+		requests collect these observations only with --diag, on a separate
+		request-ID-tagged line following the JSON result.
 		Disable after development to remove the diagnostic code and output.

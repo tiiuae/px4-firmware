@@ -134,3 +134,72 @@ Run the simulated transport tests from this folder's parent (Linux example):
 ```sh
 production_test/.venv/bin/python -m unittest production_test.test_run_command
 ```
+
+## Stage 2 firmware USB smoke test
+
+Flash the rebuilt Stage 2 image, wait for USB enumeration, and close other
+MAVLink shell clients. From this directory on the Ubuntu host:
+
+```bash
+set -o pipefail
+.venv/bin/python -u test_stage2_usb.py --port /dev/ttyACM2 --rounds 100 2>&1 | tee "stage2-$(date +%Y%m%d-%H%M%S).log"
+```
+
+Select the actual port; `/dev/ttyACM2` is an example. With the existing host uv
+installation, `uv run python -u test_stage2_usb.py --port /dev/ttyACM2 --rounds 100`
+is equivalent. On Windows use `.venv\Scripts\python.exe` and `--port COM3` (with
+the actual port). The script uses the current project's Python/dependency setup;
+it does not require the future Stage 3 Python version or station configuration.
+
+Start with `--rounds 3` for a short smoke check. The script reads `ver px4guid`
+once as a reference, checks bare `prodtest ver` and the four-topic manual
+`prodtest status` summary, exercises option order and rejection cases, then
+performs the requested number of framed GUID reads with separate USB sessions.
+Each framed response must contain exactly one tagged JSON object with the
+expected version/ID/status, null child exit status and the exact reference GUID
+payload (or null output plus a bounded failure message). Duplicate JSON keys
+and nonfinite JSON constants are rejected. The script stops on the first
+failure without retry and exits nonzero. Keep the complete log for review.
+
+This is a development smoke tool using the legacy runner's echo markers and
+prompt handling, not the Stage 3 station runner. Its IDs are local to this run;
+run it with exclusive access to an idle DUT, and resolve any previous unknown
+operation before starting. Printed host durations include connection and shell
+marker overhead; they are not firmware execution-time measurements. The script
+cannot check the remote shell return code, deterministically induce `BUSY`,
+GUID API faults or deadline expiry, or prove hard deadlines. Without `--diag`,
+it does not sample protocol stack/memory usage. The standalone CMake suite covers the fault-injected paths;
+target timing/stack/USB stability still require separate board verification.
+
+The Stage 2 smoke script accepts NSH output immediately following one or more
+`saluki>` prompts on a physical line, including the reference GUID, manual
+summaries and tagged results. The log preserves the original transcript;
+validation strips only those leading prompts. Tags embedded inside command
+echoes or other log messages are not treated as result lines.
+
+Run the transport and smoke-script regressions without hardware or dependencies
+from the repository root:
+
+```sh
+python3 -m unittest production_test.test_run_command production_test.test_stage2_smoke -v
+```
+
+For repeated protocol heap/stack observations, rebuild and flash with
+`CONFIG_PRODTEST_LEAK_DIAGNOSTICS=y`, then run from this directory:
+
+```bash
+set -o pipefail
+uv run python -u test_stage2_usb.py --port /dev/ttyACM2 --rounds 100 --diag 2>&1 | tee stage2-usb-diag.log
+```
+
+The script adds `--diag` to the successful option-order check and each repeated
+GUID request. Fixed rejection checks stay unchanged. Each monitored request
+must produce exactly one complete `@PT_DIAG id=<matching-id>` line with all
+shell/heap/stack fields (or `stack_monitoring=unavailable`). Missing, duplicate,
+wrong-ID or incomplete diagnostics fail the smoke run. A non-diagnostic firmware
+build rejects the option; the script stops without retry. The script logs the
+observations; it does not impose leak or stack-headroom acceptance thresholds.
+Protocol stack coloration now includes result serialization, but still excludes
+subsequent diagnostic printing/flush and task exit. Heap snapshots exclude task
+and shell creation/destruction. These remain observations rather than a proof
+of memory stability or worst-case stack use. Bare manual diagnostics are unchanged.
