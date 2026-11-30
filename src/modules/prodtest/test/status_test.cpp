@@ -5,11 +5,22 @@
 #include <stdio.h>
 #include <string.h>
 #include <string>
+#include <vector>
+#include <unistd.h>
 #include <drivers/drv_hrt.h>
 #include <px4_platform_common/board_common.h>
 static std::string output;
 bool published[4][4] {};
 static unsigned guid_calls;
+static bool protocol_fixture;
+static uint64_t fixture_now = 1001500;
+static uint64_t fixture_clock_step;
+static uint64_t fixture_guid_duration;
+static bool fixture_escape;
+static bool fixture_worst_escape;
+static bool fixture_overlap;
+static bool fixture_overlap_diag;
+extern "C" int prodtest_main(int argc, char *argv[]);
 static constexpr char FixtureGuid[] = "0011000000000000000059ed66281d44c27b";
 static_assert(sizeof(FixtureGuid) == PX4_GUID_FORMAT_SIZE, "GUID fixture size");
 enum class GuidBehavior { Valid, Negative, WrongLength, ShortString, Unterminated };
@@ -23,12 +34,27 @@ extern "C" int board_get_px4_guid_formated(char *buffer, int size)
 {
 	assert(size == PX4_GUID_FORMAT_SIZE); // The i.MX RT API needs its exact size.
 #if defined(PRODTEST_LEAK_DIAGNOSTICS)
-	assert(heap_samples % 2 == 1); // Entry sampling must precede the operation.
+	assert(protocol_fixture || heap_samples % 2 == 1); // Entry sampling must precede the operation.
 #endif
 	++guid_calls;
+	fixture_now += fixture_guid_duration;
+	if (fixture_overlap) {
+		fixture_overlap = false;
+		char app[] = "prodtest", ver[] = "ver", id[] = "--request-id", value[] = "ffff";
+		char timeout[] = "--timeout-ms", ms[] = "10";
+		char diag[] = "--diag";
+		char *args[] = {app, ver, id, value, timeout, ms, diag, nullptr};
+		assert(prodtest_main(fixture_overlap_diag ? 7 : 6, args) == 1);
+		assert(prodtest_main(2, args) == 1); // Legacy manual requests share ownership.
+	}
 
 	if (guid_behavior == GuidBehavior::Negative) { return -1; }
 	memcpy(buffer, FixtureGuid, sizeof(FixtureGuid));
+	if (fixture_escape) {
+		const unsigned char special[] = {'"', '\\', '\n', '\r', '\t', 1, 0x80};
+		memcpy(buffer, special, sizeof(special));
+	}
+	if (fixture_worst_escape) { memset(buffer, 0x80, size - 1); }
 	if (guid_behavior == GuidBehavior::WrongLength) { return PX4_GUID_FORMAT_SIZE - 2; }
 	if (guid_behavior == GuidBehavior::ShortString) { buffer[4] = '\0'; }
 	if (guid_behavior == GuidBehavior::Unterminated) { buffer[size - 1] = 'x'; }
@@ -80,9 +106,11 @@ struct mallinfo mallinfo()
 {
 	assert(!in_scheduler_callback);
 	const bool entry = heap_samples++ % 2 == 0;
-	assert(entry ? heap_samples == guid_calls * 2 + 1 : heap_samples == guid_calls * 2);
+	if (!protocol_fixture) {
+		assert(entry ? heap_samples == guid_calls * 2 + 1 : heap_samples == guid_calls * 2);
+	}
 
-	if (!entry && guid_behavior == GuidBehavior::Valid) {
+	if (!protocol_fixture && !entry && guid_behavior == GuidBehavior::Valid) {
 		assert(output.find("PX4GUID: ") == 0); // Exit includes GUID output.
 	}
 
@@ -99,7 +127,11 @@ int test_printf(const char *format, ...)
 {
 #if defined(PRODTEST_LEAK_DIAGNOSTICS)
 	assert(!in_scheduler_callback);
-	if (strncmp(format, "prodtest ver:", sizeof("prodtest ver:") - 1) == 0) {
+	if (strncmp(format, "@PT_DIAG", 8) == 0) {
+		assert(heap_samples % 2 == 0);
+		assert(lseek(STDOUT_FILENO, 0, SEEK_CUR) > 0); // Result already serialized and flushed.
+	}
+	if (strcmp(format, "prodtest ver: %s") == 0) {
 		assert(heap_samples % 2 == 0); // Summary reporting follows exit sampling.
 	}
 #endif
@@ -116,10 +148,208 @@ int test_printf(const char *format, ...)
 	output += buffer;
 	return n;
 }
-uint64_t hrt_absolute_time() { return 1001500; }
-#include "../prodtest_main.cpp"
-int main()
+uint64_t hrt_absolute_time()
 {
+	const uint64_t now = fixture_now;
+	fixture_now += fixture_clock_step;
+	return now;
+}
+#include "../prodtest_main.cpp"
+// Capture actual stdio protocol output, independently of the PX4 raw-log stub.
+static std::string invoke(std::vector<std::string> words, int expected)
+{
+	std::vector<char *> args;
+	for (auto &word : words) { args.push_back(&word[0]); }
+	args.push_back(nullptr);
+	FILE *capture = tmpfile();
+	assert(capture);
+	fflush(stdout);
+	const int saved = dup(STDOUT_FILENO);
+	assert(saved >= 0 && dup2(fileno(capture), STDOUT_FILENO) >= 0);
+	assert(prodtest_main(words.size(), args.data()) == expected);
+	fflush(stdout);
+	assert(dup2(saved, STDOUT_FILENO) >= 0);
+	close(saved);
+	rewind(capture);
+	std::string wire;
+	char buffer[256];
+	size_t count;
+	while ((count = fread(buffer, 1, sizeof(buffer), capture))) { wire.append(buffer, count); }
+	fclose(capture);
+	return wire;
+}
+
+static int protocol_tests()
+{
+	protocol_fixture = true;
+	const std::vector<std::string> request = {"prodtest", "ver", "--request-id", "002a", "--timeout-ms", "10"};
+	const std::string prefix = "@PT_RESULT {\"v\":1,\"id\":\"002a\",\"status\":\"";
+	for (unsigned i = 0; i < 100; ++i) {
+		assert(invoke(request, 0) == prefix + "OK\",\"command_exit_code\":null,\"output\":\"PX4GUID: "
+		       + FixtureGuid + "\\u000a\"}\n");
+	}
+	assert(guid_calls == 100);
+	// Option order and uint32 upper boundary.
+	assert(invoke({"prodtest", "ver", "--timeout-ms", "4294967295", "--request-id", "0000"}, 0).find("\"id\":\"0000\"") != std::string::npos);
+	for (const std::string value : {"0", "-1", "+1", "", "1x", "1.5", "4294967296", "99999999999999999999", "1\n"}) {
+		auto words = request;
+		words[5] = value;
+		assert(invoke(words, 1).find(prefix + "INVALID_COMMAND") == 0);
+	}
+	for (const std::string value : {"002A", "abc", "abcde", "zzzz", "00\n0", "\"bad"}) {
+		auto words = request;
+		words[3] = value;
+		assert(invoke(words, 1).find("\"id\":null,\"status\":\"INVALID_COMMAND\"") != std::string::npos);
+	}
+	for (const auto &tail : std::vector<std::vector<std::string>> {
+		{"extra"}, {"--timeout-ms", "1"}, {"--request-id", "002a"}, {"--request-id", "beef"}, {"--"}}) {
+		auto words = request;
+		words.insert(words.end(), tail.begin(), tail.end());
+		assert(invoke(words, 1).find("\"status\":\"INVALID_COMMAND\"") != std::string::npos);
+	}
+	assert(invoke({"prodtest", "ver", "--request-id", "002a"}, 1).find(prefix + "INVALID_COMMAND") == 0);
+	assert(invoke({"prodtest", "ver", "--timeout-ms", "10"}, 1).find("\"id\":null") != std::string::npos);
+	assert(invoke({"prodtest", "ver", "--request-id", "--timeout-ms", "10"}, 1).find("INVALID_COMMAND") != std::string::npos);
+	assert(invoke({"prodtest", "ver", "--request-id", "002a", "--timeout-ms"}, 1).find(prefix + "INVALID_COMMAND") == 0);
+	assert(invoke({"prodtest", "ver", "--request-id", "002a", "--request-id", "beef", "--timeout-ms", "10"}, 1)
+	       .find("\"id\":null,\"status\":\"INVALID_COMMAND\"") != std::string::npos);
+	assert(guid_calls == 101); // Malformed requests must never touch the board API.
+	auto unsupported = request;
+	unsupported[1] = "exec";
+	assert(invoke(unsupported, 1).find(prefix + "UNSUPPORTED_COMMAND") == 0);
+	assert(guid_calls == 101);
+
+	fixture_escape = true;
+	const auto escaped = invoke(request, 0);
+	assert(escaped.find("PX4GUID: \\\"\\\\\\u000a\\u000d\\u0009\\u0001\\u0080") != std::string::npos);
+	assert(escaped.find('\n') == escaped.size() - 1); // Exactly one physical line.
+	fixture_escape = false;
+	for (GuidBehavior failure : {GuidBehavior::Negative, GuidBehavior::WrongLength,
+		     GuidBehavior::ShortString, GuidBehavior::Unterminated}) {
+		guid_behavior = failure;
+		assert(invoke(request, 1) == prefix + "GUID_READ_FAILED\",\"command_exit_code\":null,\"output\":null,"
+		       "\"message\":\"Board GUID API returned an invalid length or termination.\"}\n");
+	}
+	guid_behavior = GuidBehavior::Valid;
+	fixture_guid_duration = 9999;
+	assert(invoke(request, 0).find(prefix + "OK") == 0);
+	for (uint64_t duration : {10000, 10001}) {
+		fixture_guid_duration = duration;
+		assert(invoke(request, 1).find(prefix + "EXEC_TIMEOUT") == 0);
+	}
+	guid_behavior = GuidBehavior::Negative;
+	assert(invoke(request, 1).find(prefix + "EXEC_TIMEOUT") == 0); // Deadline takes precedence.
+	guid_behavior = GuidBehavior::Valid;
+	fixture_guid_duration = 0;
+	assert(invoke({"prodtest", "ver", "--request-id", "ffff", "--timeout-ms", "1"}, 0).find("\"status\":\"OK\"") != std::string::npos);
+	fixture_clock_step = 10000;
+	const unsigned before = guid_calls;
+	assert(invoke(request, 1).find("Deadline expired before GUID read") != std::string::npos);
+	assert(guid_calls == before);
+	fixture_clock_step = 0;
+	assert(output.empty());
+	fixture_overlap = true;
+	const auto overlap = invoke(request, 0);
+	assert(overlap.find("@PT_RESULT {\"v\":1,\"id\":\"ffff\",\"status\":\"BUSY\"") == 0);
+	assert(overlap.find("\n" + prefix + "OK") != std::string::npos);
+	assert(output == "prodtest ver: BUSY\n");
+	output.clear();
+	assert(guid_calls == before + 1);
+	assert(invoke(request, 0).find(prefix + "OK") == 0); // Ownership released on all paths.
+	assert(output.empty()); // No diagnostics or unframed payload on protocol requests.
+#if defined(PRODTEST_LEAK_DIAGNOSTICS)
+	assert(heap_samples == 0 && diagnostic_samples == 0 && stack_samples == 0);
+#endif
+	// Exercise maximum GUID escaping through the actual CLI/serializer.
+	fixture_worst_escape = true;
+	std::string expanded;
+	for (unsigned i = 0; i < PX4_GUID_FORMAT_SIZE - 1; ++i) { expanded += "\\u0080"; }
+	assert(invoke(request, 0) == prefix + "OK\",\"command_exit_code\":null,\"output\":\"PX4GUID: "
+	       + expanded + "\\u000a\"}\n");
+	fixture_worst_escape = false;
+	// A full buffer stays terminated and rejects extra bytes. Worst-case JSON
+	// expansion must also refuse overflow rather than overwrite the response.
+	ResultFrame full;
+	assert(full.append(std::string(511, 'x').c_str()));
+	assert(!full.append('x') && strlen(full.data()) == 511);
+	ResultFrame fits;
+	assert(fits.quoted(std::string(84, char(0x80)).c_str()));
+	assert(strlen(fits.data()) == 506);
+	ResultFrame exceeds;
+	assert(!exceeds.quoted(std::string(85, char(0x80)).c_str()));
+	assert(strlen(exceeds.data()) <= 511);
+	puts("protocol: framing, escaping, validation, direct failures, overlap and deadline checks passed");
+	return 0;
+}
+
+static int protocol_diagnostic_tests()
+{
+	protocol_fixture = true;
+	std::vector<std::string> request = {"prodtest", "ver", "--diag", "--request-id", "002a", "--timeout-ms", "10"};
+	const std::string prefix = "@PT_RESULT {\"v\":1,\"id\":\"002a\",\"status\":\"";
+	auto duplicate = request;
+	duplicate.push_back("--diag");
+	assert(invoke(duplicate, 1).find(prefix + "INVALID_COMMAND") == 0);
+	assert(invoke({"prodtest", "ver", "--diag"}, 1).find("INVALID_COMMAND") != std::string::npos);
+	assert(guid_calls == 0 && output.empty());
+#if defined(PRODTEST_LEAK_DIAGNOSTICS)
+	for (int delta : {64, 0, -64}) {
+		fixture_heap_end = fixture_heap_start + delta;
+		const unsigned samples = heap_samples;
+		const auto wire = invoke(request, 0);
+		assert(wire.find(prefix + "OK") == 0 && wire.find("@PT_DIAG") == std::string::npos);
+		assert(heap_samples == samples + 2);
+		assert(output.find("@PT_DIAG id=002a, shell_tasks=1,") == 0);
+		assert(output.find("heap_used_delta_bytes=" + std::to_string(delta) + ",") != std::string::npos);
+		assert(output.find("heap_used_start_bytes=1000, heap_used_end_bytes=" + std::to_string(fixture_heap_end)) != std::string::npos);
+		assert(output.find("heap_peak_used_bytes=2000" + stack_suffix + "\n") != std::string::npos);
+		assert(output.find('\n') == output.size() - 1);
+		output.clear();
+	}
+	for (GuidBehavior failure : {GuidBehavior::Negative, GuidBehavior::WrongLength,
+		     GuidBehavior::ShortString, GuidBehavior::Unterminated}) {
+		guid_behavior = failure;
+		const unsigned samples = heap_samples;
+		assert(invoke(request, 1).find(prefix + "GUID_READ_FAILED") == 0);
+		assert(heap_samples == samples + 2 && output.find("@PT_DIAG id=002a,") == 0);
+		output.clear();
+	}
+	guid_behavior = GuidBehavior::Valid;
+	fixture_guid_duration = 10000;
+	assert(invoke(request, 1).find(prefix + "EXEC_TIMEOUT") == 0);
+	assert(output.find("@PT_DIAG id=002a,") == 0);
+	output.clear();
+	fixture_guid_duration = 0;
+	fixture_clock_step = 10000;
+	const unsigned calls = guid_calls;
+	assert(invoke(request, 1).find("Deadline expired before GUID read") != std::string::npos);
+	assert(guid_calls == calls && output.find("@PT_DIAG id=002a,") == 0);
+	output.clear();
+	fixture_clock_step = 0;
+	fixture_overlap = fixture_overlap_diag = true;
+	const unsigned samples = heap_samples;
+	const auto overlap = invoke(request, 0);
+	assert(overlap.find("\"status\":\"BUSY\"") != std::string::npos);
+	assert(heap_samples == samples + 2); // Busy --diag request did not collect.
+	assert(output.find("@PT_DIAG id=ffff") == std::string::npos);
+	assert(output.find("@PT_DIAG id=002a,") != std::string::npos);
+	output.clear();
+	// Omitting --diag still suppresses all protocol monitoring.
+	request.erase(request.begin() + 2);
+	const unsigned last_samples = heap_samples;
+	assert(invoke(request, 0).find(prefix + "OK") == 0);
+	assert(heap_samples == last_samples && output.empty());
+#else
+	assert(invoke(request, 1).find("Diagnostics are disabled in this firmware build.") != std::string::npos);
+	assert(guid_calls == 0 && output.empty());
+#endif
+	puts("protocol diagnostics: opt-in, build gating, fields, error paths and emission order passed");
+	return 0;
+}
+
+int main(int argc, char *argv[])
+{
+	if (argc > 1) { return strcmp(argv[1], "diag") == 0 ? protocol_diagnostic_tests() : protocol_tests(); }
 	char app[] = "prodtest", status[] = "status", extra[] = "extra", ver[] = "ver", exec[] = "exec";
 	char *args[] = {app, status, extra, nullptr};
 #if defined(PRODTEST_LEAK_DIAGNOSTICS)

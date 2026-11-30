@@ -9,7 +9,103 @@ The caller supplies exactly `PX4_GUID_FORMAT_SIZE` bytes (currently 37), includi
 space for the NUL terminator. The board API returns a character count, not a
 zero-for-success code. `prodtest` accepts only the expected 36-character result
 with correct string termination. It prints the GUID only for a valid result.
+Manual and protocol handlers share one GUID-read/validation helper. Its buffer
+parameter is an array reference, preserving the exact required size at compile
+time. Each handler retains its own formatting, deadline and diagnostic behavior.
 Identity comparison and production acceptance remain the caller's responsibility.
+
+## Firmware result protocol (Stage 2)
+
+```text
+prodtest ver --request-id 002a --timeout-ms 10000
+@PT_RESULT {"v":1,"id":"002a","status":"OK","command_exit_code":null,"output":"PX4GUID: <board-guid>\n"}
+```
+
+The two options may appear in either order and must each appear exactly once.
+IDs are exactly four lowercase hexadecimal digits. Timeouts are decimal integers
+from 1 through 4294967295 milliseconds, with no sign, spaces or suffix. Both
+options are required on the protocol path; no default is silently supplied.
+Bare `prodtest ver` retains the manual output described below.
+
+Each handled protocol request emits one compact JSON object after the literal
+`@PT_RESULT ` tag, followed by LF, with no padding or diagnostic suffix. All
+payload controls, quotes, backslashes and non-ASCII bytes are JSON escaped
+(`\u000a` and `\n` both represent the payload's final newline). The GUID payload
+is the complete `ver px4guid` text. `command_exit_code` is always JSON `null`:
+there is no child process. `OK` returns zero; every operational failure returns
+one. Failure responses have `output:null` and a fixed, bounded `message`.
+
+| Status | Meaning |
+| --- | --- |
+| `OK` | A complete, correctly sized/terminated board API result was obtained within the checked budget. TestStand evaluates the identity. |
+| `INVALID_COMMAND` | Missing, duplicate, invalid or unknown options, or extra positional arguments; board API was not called. |
+| `UNSUPPORTED_COMMAND` | Well-formed protocol options on an operation other than `ver`; board API was not called. |
+| `BUSY` | Another manual or protocol identity invocation owns the operation. No work was queued or started. |
+| `GUID_READ_FAILED` | The board API returned an invalid count or termination. This is a direct-API failure, with no fabricated child exit code. |
+| `EXEC_TIMEOUT` | The deadline expired before dispatch, or the direct call/validation returned at or after the deadline. No child or capture resources remain. |
+
+Malformed requests preserve a valid unique request ID when available. An absent,
+invalid or duplicated ID is represented by JSON `null`; receivers must treat it
+as an uncorrelatable rejection, never a matching success. Unknown operations
+without protocol options retain ordinary CLI usage behavior. `prodtest status`
+continues to accept trailing arguments as before and never becomes a protocol
+operation, even if its arguments look like protocol options.
+
+A shared PX4 atomic ownership flag prevents overlapping identity reads in this flat
+firmware image, including legacy manual reads. Ownership lasts through result
+emission and is released on every ordinary return. Rejected requests do not
+wait to execute. A separate shared output mutex serializes complete protocol
+frames across tasks, including their stdio flushes. This bypasses PX4's short
+raw-log formatting buffer. Transmission may block on stdout and is outside the
+operation budget; it does not establish an upper bound for USB result delivery.
+Unrelated shell/task logging is outside this mutex's control.
+
+The monotonic absolute deadline starts after valid request parsing, before
+ownership acquisition. It is checked before calling the board API and after
+GUID retrieval, validation and payload construction. Deadline expiry takes
+precedence over an invalid board result. No timer is reset, cancellation task
+launched or cleanup allowance added. The selected i.MX RT API uses fixed-count
+register reads and bounded formatting loops; no wait or child lifecycle exists.
+**These checks detect an overrun when the direct call returns; they cannot
+preempt that call or enforce a hard deadline against scheduler delays.** Target
+worst-case timing, the larger protocol path's stack use, and the actual USB
+result/prompt boundary still need verification on the rebuilt image. A hung API
+cannot produce a timeout envelope. No hard real-time qualification is claimed.
+
+Protocol requests collect no heap/stack diagnostics by default. With
+`CONFIG_PRODTEST_LEAK_DIAGNOSTICS=y`, opt in using:
+
+```text
+prodtest ver --request-id 002a --timeout-ms 10000 --diag
+```
+
+`--diag` may appear anywhere among the outer options, at most once. It requires
+both request metadata options; bare manual `prodtest ver` retains its automatic
+diagnostics. A build with monitoring disabled returns `INVALID_COMMAND` with
+`Diagnostics are disabled in this firmware build.` before reading the GUID.
+Duplicates are malformed requests, also rejected before dispatch.
+
+The JSON result remains unchanged. Following it, an acquired identity request
+prints a separate line beginning `@PT_DIAG id=002a`, followed by the same comma-
+separated shell/heap/stack fields documented below. The diagnostic line carries
+no operational verdict. Malformed, unsupported and busy requests collect and
+print no diagnostic data. An acquired request reports diagnostics even on GUID
+failure or deadline expiry. The shared output mutex covers each complete
+protocol or diagnostic line and its flush; other request lines may appear
+between a result and its diagnostic, so correlate by ID.
+
+Heap entry is sampled after ownership acquisition, before the dispatch deadline
+check. Exit is sampled after result serialization and its stdio flush, before
+diagnostic reporting. The stack watermark is then read while ownership is still
+held: it includes the result serialization path and earlier collector calls,
+but excludes subsequent diagnostic printing/flush and task exit. Heap and stack
+observations include monitoring overhead and concurrent system activity; they
+are not a leak or hard-deadline verdict. Diagnostic reporting follows the
+result, outside the operation budget, and can add response latency. A caller
+wanting these observations must wait for the diagnostic line or command prompt,
+not close the connection immediately upon receiving the JSON result.
+
+Stage 3's Python JSON runner is not implemented.
 
 ## Manual output
 
@@ -24,19 +120,19 @@ An unexpected API return length, short string or missing terminator prints
 `prodtest ver: GUID_READ_FAILED` without a GUID payload. The CLI returns zero for
 `OK` and one for a read/format failure or unsupported command.
 
-The former `command_exit_code`, `errno` and `resources_released` summary fields
-have been removed: this operation has no child exit status or capture resources.
-There is no subprocess deadline to configure or cancel. The direct i.MX RT
+The former manual `command_exit_code`, `errno` and `resources_released` summary
+fields remain removed: this operation has no child exit status or capture resources.
+The manual form has no configurable operation deadline. The direct i.MX RT
 implementation performs fixed register reads and bounded formatting; this does
 not establish a measured worst-case time for console/USB delivery.
 
 `prodtest status` retains its existing published-sensor summary, formatting and
 return behavior: zero if any topic instance can be copied, otherwise one. Its
 previous handling of trailing arguments is preserved. Development diagnostics
-add a separate stack-summary line after the sensor rows. Only the exact
-`prodtest ver` form is accepted for identity. There is no generic `exec`,
-listener dispatch, new sensor operation, request-ID parsing or JSON wire framing.
-The new protocol and Python JSON runner remain later stages.
+add a separate stack-summary line after the sensor rows. Identity accepts the
+manual form and the explicit protocol options above. There is no generic
+`exec`, listener dispatch or new sensor operation. The Python JSON runner
+remains a later stage.
 
 ## Build configuration and shell lifecycle
 
@@ -72,8 +168,20 @@ close-on-exec experiment were removed; the common launchers are back to their
 pre-experiment implementation.
 
 Linking explicitly depends on `arch_version`, which supplies the board identity
-API. The 8192-byte stack override needed by the old capture result was removed;
-the module uses PX4's default main stack size (2048 bytes on this target).
+API. The old capture executor's 8192-byte stack override remains removed.
+The production-test command now explicitly requests `STACK_MAIN 3072`, increasing
+its allocation by 1024 bytes over the former 2048-byte default. The observed
+usable stack is smaller because task setup, arguments and alignment consume part
+of that allocation; the exact post-change headroom needs target measurement.
+This changes only the `prodtest` task allocation.
+
+Result serialization escapes strings directly into one bounded 512-byte response
+buffer, removing the former 277-byte escaped-payload temporary. It uses no shared
+scratch buffer or heap allocation. Every append reserves the NUL terminator;
+assembly failure returns nonzero before any partial result is written. Existing
+result fields and escaping are preserved. The host fixtures check maximum GUID
+escaping, exact buffer capacity and overflow refusal, plus the explicit stack
+allocation with monitoring enabled and disabled.
 
 Historical observations, including the round-51 spawn failure and the earlier
 200-cycle log review, are preserved in
@@ -134,7 +242,7 @@ not measured. Diagnostic overhead can increase usage compared with the disabled
 build. These observations do not impose a new pass/fail threshold or change the
 command's return code. To remove all monitoring, set the existing flag to `n`.
 
-There are exactly two heap snapshots for each accepted `prodtest ver`, including
+There are exactly two heap snapshots for each accepted manual `prodtest ver`, including
 read/format failures. Entry is immediately before GUID retrieval; exit is after
 GUID retrieval/validation and any GUID payload output, before the result summary,
 shell enumeration and diagnostic printing. The free/largest-block fields come
@@ -184,7 +292,22 @@ cmake --build /tmp/prodtest-stage1-build -j 4
 ctest --test-dir /tmp/prodtest-stage1-build --output-on-failure
 ```
 
-The suite now contains six checks. It compiles the actual CLI against controlled
+The suite now contains twelve checks. Three additional `protocol_diag_*`
+checks verify opt-in collection, duplicate/missing-option rejection, disabled-
+build rejection without GUID access, signed heap changes, stack fields with and
+without coloration, GUID failure/timeout reporting, no sampling on busy requests,
+and result-before-diagnostic sampling order. All diagnostic writes are checked
+against the target raw-log formatting limit. Three protocol checks exercise the real CLI
+with diagnostics disabled, enabled, and enabled without stack coloration. They
+cover 100 repeated framed results, exact fields and null child status, option
+ordering, ID validation, duplicate/missing/unknown options, uint32 timeout limits,
+unsupported operations, JSON escaping, direct API failures, deadline boundaries,
+pre-dispatch expiry, reentrant overlap rejection, shared manual/protocol ownership
+and ownership release after failures. Protocol output uses actual stdio, including
+frames longer than the raw-log buffer; diagnostics never contaminate it.
+The CLI tests compile against the real `px4_platform_common/atomic.h` rather
+than the host C++ atomic library: this NuttX C++ library does not provide
+`std::atomic_flag`. The original six checks remain. The suite compiles the actual CLI against controlled
 board/topic fixtures, testing exact API buffer sizing, 100 repeated direct GUID
 reads, malformed API results, published/unpublished sensor text and diagnostics
 on/off. Task fixtures verify that pthreads and kernel threads are excluded from

@@ -8,6 +8,8 @@ px4_add_module(
 	MODULE modules__prodtest
 	MAIN prodtest
 	NO_DAEMON
+	# Allow margin for protocol serialization, stdio and optional diagnostics.
+	STACK_MAIN 3072
 	SRCS
 		prodtest_main.cpp
 	DEPENDS
