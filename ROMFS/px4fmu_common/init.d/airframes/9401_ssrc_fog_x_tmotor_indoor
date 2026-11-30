@@ -1,0 +1,73 @@
+#!/bin/sh
+#
+# @name SSRC Quad X on T-Motor M690 series (Indoor)
+#
+# @type Quadrotor x
+# @class Copter
+#
+# @maintainer Jukka Laitinen <jukkax@ssrc.tii.ae>
+#
+# @board px4_fmu-v2 exclude
+# @board bitcraze_crazyflie exclude
+#
+
+. ${R}etc/init.d/airframes/4401_ssrc_fog_x_tmotor
+
+# Indoor defaults from ssrc_config/config_indoor.txt (mocap fake GPS).
+# Disable internal GPS
+param set-default GPS_1_CONFIG 0
+
+# Disable magnetometer
+param set-default CAL_MAG0_PRIO 1
+param set-default CAL_MAG1_PRIO 0
+param set-default CAL_MAG2_PRIO 0
+param set-default CAL_MAG3_PRIO 0
+param set-default EKF2_MAG_TYPE 5
+param set-default SYS_HAS_MAG 0
+
+# Set waypoint acceptance radius to 0.5m
+param set-default NAV_ACC_RAD 0.5
+
+# Set height acceptance radius to 0.3m
+param set-default NAV_MC_ALT_RAD 0.3
+
+# Enable LL40LS in i2c and use that as main height source for EKF
+param set-default EKF2_HGT_REF 2
+param set-default SENS_EN_LL40LS 2
+param set-default EKF2_RNG_CTRL 2
+
+# Enable GPS Yaw fusion
+param set-default EKF2_GPS_CTRL 11
+
+# Disable external vision aid
+param set-default EKF2_EV_CTRL 0
+
+# RTL altitudes to avoid hitting the roof
+param set-default RTL_DESCEND_ALT 2
+param set-default RTL_RETURN_ALT 2
+
+# Offboard failsafe, set to land immediately even when RC is available
+param set-default COM_OBL_RC_ACT 4
+
+# RC failsafe, land immediately
+param set-default NAV_RCL_ACT 3
+
+# Cruise speed
+param set-default MPC_XY_CRUISE 2.0
+
+# Track trajectory more aggressively (default 0.5)
+param set-default MPC_XY_TRAJ_P 0.7
+
+# Limit upward movement speed for safety
+param set-default MPC_Z_VEL_MAX_UP 1.0
+
+# Smoothing trajectory a bit when using AutoLineSmoothVel
+param set-default MPC_JERK_AUTO 8
+param set-default MPC_ACC_HOR 3
+
+# Default Flight Modes and Kill Switch
+param set-default COM_FLTMODE1 0
+param set-default COM_FLTMODE4 2
+param set-default COM_FLTMODE6 11
+param set-default RC_MAP_FLTMODE 5
+param set-default RC_MAP_KILL_SW 7

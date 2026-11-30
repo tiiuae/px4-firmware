@@ -98,6 +98,10 @@ if(CONFIG_MODULES_MC_RATE_CONTROL)
 		# [9000, 9999] Octorotor +
 		9001_octo_+
 
+		# SSRC indoor quadrotors
+		9400_ssrc_fog_x_indoor
+		9401_ssrc_fog_x_tmotor_indoor
+
 		# [11000, 11999] Hexa Cox
 		11001_hexa_cox
 
@@ -168,6 +172,9 @@ if(CONFIG_MODULES_ROVER_DIFFERENTIAL)
 		50005_ssrc_scout_mini_rover
 		50006_ssrc_bunker_rover
 		50007_ssrc_bunker_mini_rover
+
+		# SSRC indoor differential rover
+		90005_ssrc_scout_mini_rover_indoor
 	)
 endif()
 

@@ -1,0 +1,50 @@
+#!/bin/sh
+#
+# @name SSRC SCOUT MINI UGV (Indoor)
+#
+# @url https://global.agilex.ai/products/scout-mini
+#
+# @type Rover
+# @class Rover
+#
+# @board px4_fmu-v2 exclude
+# @board bitcraze_crazyflie exclude
+#
+
+. ${R}etc/init.d/airframes/50005_ssrc_scout_mini_rover
+
+# Indoor defaults from ssrc_config/config_indoor_rover.txt (mocap fake GPS).
+# Disable internal GPS
+param set-default GPS_1_CONFIG 0
+
+# Disable magnetometer
+param set-default CAL_MAG0_PRIO 1
+param set-default CAL_MAG1_PRIO 0
+param set-default CAL_MAG2_PRIO 0
+param set-default CAL_MAG3_PRIO 0
+param set-default EKF2_MAG_TYPE 5
+param set-default SYS_HAS_MAG 0
+
+# GPS height reference (no range finder)
+param set-default EKF2_HGT_REF 1
+param set-default EKF2_RNG_CTRL 0
+param set-default EKF2_BARO_CTRL 0
+
+# Enable GPS Yaw fusion
+param set-default EKF2_GPS_CTRL 11
+
+# Disable external vision aid
+param set-default EKF2_EV_CTRL 0
+
+# Offboard failsafe, set to land immediately even when RC is available
+param set-default COM_OBL_RC_ACT 4
+
+# Rover Pure Pursuit
+param set-default PP_LOOKAHD_MIN 1.0
+
+# Default Flight Modes and Kill Switch
+param set-default COM_FLTMODE1 0
+param set-default COM_FLTMODE4 2
+param set-default COM_FLTMODE6 11
+param set-default RC_MAP_FLTMODE 5
+param set-default RC_MAP_KILL_SW 7
