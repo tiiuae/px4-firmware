@@ -12,8 +12,10 @@ param set CAL_MAG3_PRIO 0
 param set EKF2_MAG_TYPE 5
 param set SYS_HAS_MAG 0
 
-param set EKF2_HGT_REF 2
-param set EKF2_RNG_CTRL 2
+# GPS height reference (no range finder)
+param set EKF2_HGT_REF 1
+param set EKF2_RNG_CTRL 0
+param set EKF2_BARO_CTRL 0
 
 # Enable GPS Yaw fusion
 param set EKF2_GPS_CTRL 11
@@ -24,8 +26,8 @@ param set EKF2_EV_CTRL 0
 # Offboard failsafe, set to land immediately even when RC is available
 param set COM_OBL_RC_ACT 4
 
-# NAV_ACC_RAD
-param set NAV_ACC_RAD 1
+# Rover Pure Pursuit
+param set PP_LOOKAHD_MIN 1.0
 
 # Default Flight Modes and Kill Switch
 param set COM_FLTMODE1 0
