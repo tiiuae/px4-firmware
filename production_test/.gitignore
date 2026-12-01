@@ -1,5 +1,6 @@
 .venv/
 __pycache__/
+station.json
 !pyproject.toml
 !.python-version
 !uv.lock

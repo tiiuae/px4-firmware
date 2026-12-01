@@ -282,6 +282,25 @@ not a valid end measurement of 221 bytes. All visible shell/free/largest-block
 and entry-used measurements were constant, but end/delta/peak could not be
 assessed from that log. Rebuild and capture a fresh log to verify those fields.
 
+## Production USB heartbeat
+
+The Salukini production-test overlay selects
+`CONFIG_MAVLINK_USB_HEARTBEAT_RATE=10`. Each USB CDC-ACM MAVLink instance starts
+with a 10 Hz heartbeat, including when USB is attached after boot or reattached
+after a disconnect. The setting is applied during MAVLink initialization; the
+existing `cdcacm_autostart` lifecycle is unchanged. Ethernet retains its 1 Hz
+heartbeat. Other builds default to 1 Hz for USB unless they override the option.
+The upstream Python shell client is unchanged. No separate configuration task,
+readiness polling or post-start stream command is needed.
+
+After rebuilding with `px4build salukini_prodtest` and flashing, run
+`mavlink status streams` on the debug UART. Confirm `HEARTBEAT 10.00 (10.000)`
+for the USB instance and `1.00 (1.000)` for Ethernet. Repeat with USB attached at
+boot, attached after boot, and disconnected/reconnected. No manual
+`mavlink stream` command should be needed. Also verify the JSON identity call
+succeeds after reconnect. Runtime stream commands can override the rate until
+the instance restarts.
+
 ## Host regression checks
 
 From the repository root:

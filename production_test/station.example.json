@@ -1,0 +1,6 @@
+{
+  "port": "/dev/ttyACM2",
+  "connect_timeout_ms": 1000,
+  "exec_timeout_ms": 10000,
+  "response_margin_ms": 500
+}
