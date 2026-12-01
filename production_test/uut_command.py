@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""One USB production operation; exactly one API A JSON object on stdout."""
+"""One USB or UDP production operation; one API A JSON object on stdout."""
 
 import argparse
 from contextlib import redirect_stdout
+from functools import partial
+from ipaddress import IPv4Address
 import json
 import math
 import os
@@ -105,13 +107,29 @@ def load_config(path):
         if len(text) > 16384:
             raise ValueError("Station configuration exceeds 16384 characters")
         config = strict_json(text)
-        allowed = {"port", "state_dir", "connect_timeout_ms", "exec_timeout_ms", "response_margin_ms"}
+        allowed = {"transport", "port", "dut_ip", "dut_port", "state_dir",
+                   "connect_timeout_ms", "exec_timeout_ms", "response_margin_ms"}
         if not isinstance(config, dict) or set(config) - allowed:
             raise ValueError("Unknown station configuration fields")
         port = config.get("port")
-        # Explicit OS serial paths only; never accept MAVLink network URLs.
-        if not isinstance(port, str) or not re.fullmatch(r"(?:/dev/[^\s\x00]+|COM[1-9][0-9]*)", port):
-            raise ValueError("Set port to an explicit /dev/... or COM... serial endpoint")
+        transport = config.setdefault("transport", "usb")
+        if transport == "usb":
+            if not isinstance(port, str) or not re.fullmatch(r"(?:/dev/[^\s\x00]+|COM[1-9][0-9]*)", port):
+                raise ValueError("Set port to an explicit /dev/... or COM... serial endpoint")
+            if {"dut_ip", "dut_port"} & set(config):
+                raise ValueError("dut_ip/dut_port apply only to UDP transport")
+        elif transport == "udp":
+            if port != "udpin:192.168.202.254:14540":
+                raise ValueError("UDP requires port udpin:192.168.202.254:14540 for the current firmware")
+            ip = config.get("dut_ip")
+            address = IPv4Address(ip) if isinstance(ip, str) else None
+            if (address is None or str(address) != ip or address.is_unspecified
+                    or address.is_multicast or ip == "255.255.255.255"):
+                raise ValueError("dut_ip must be an explicit unicast IPv4 address")
+            if type(config.get("dut_port")) is not int or not 1 <= config["dut_port"] <= 65535:
+                raise ValueError("dut_port must be an integer from 1 to 65535")
+        else:
+            raise ValueError("transport must be usb or udp")
         for name, default in (("connect_timeout_ms", 1000), ("exec_timeout_ms", 10000),
                               ("response_margin_ms", 500)):
             value = config.setdefault(name, default)
@@ -203,11 +221,18 @@ class ResultReader:
 
 def exchange(config, request_id, diagnostics, transport_factory=None):
     if transport_factory is None:
-        if __package__:
-            from .usb_shell import UsbShell
+        if config.get("transport", "usb") == "udp":
+            if __package__:
+                from .udp_shell import UdpShell
+            else:
+                from udp_shell import UdpShell
+            transport_factory = partial(UdpShell, peer=(config["dut_ip"], config["dut_port"]))
         else:
-            from usb_shell import UsbShell
-        transport_factory = UsbShell
+            if __package__:
+                from .usb_shell import UsbShell
+            else:
+                from usb_shell import UsbShell
+            transport_factory = UsbShell
     wire = build_command("prodtest ver", request_id, config["exec_timeout_ms"])
     phase = "connect"
     connection = None
@@ -251,11 +276,11 @@ def exchange(config, request_id, diagnostics, transport_factory=None):
                 connection.close()
             except Exception as exc:
                 diagnostics.add(f"Close failed: {exc}")
-                raise RunnerError("LINK_LOST", f"Could not release USB connection: {exc}") from exc
+                raise RunnerError("LINK_LOST", f"Could not release MAVLink connection: {exc}") from exc
 
 
 def run(command, config_path, diagnostics, transport_factory=None):
-    build_command(command, "0000", 10000)  # Validate before touching state/USB.
+    build_command(command, "0000", 10000)  # Validate before touching state/transport.
     config = load_config(config_path)
     directory = Path(config["state_dir"])
     try:

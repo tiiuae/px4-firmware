@@ -16,7 +16,17 @@ else:
     from mavlink_shell import MavlinkSerialPort
 
 
-class _ProductionSerial(mavutil.mavserial):
+class _ShellReceive:
+    def recv_match(self, **kwargs):
+        message = self.owner.receive(self.owner.deadline)
+        if (message is not None and message.get_type() == "SERIAL_CONTROL"
+                and (message.get_srcSystem(), message.get_srcComponent()) == self.owner.target
+                and message.device == self.owner.port and 0 < message.count <= 70):
+            return message
+        return None
+
+
+class _ProductionSerial(_ShellReceive, mavutil.mavserial):
     """Use pymavlink's serial transport with explicit write failure reporting."""
     def __init__(self, endpoint, owner):
         self.owner = owner
@@ -40,16 +50,6 @@ class _ProductionSerial(mavutil.mavserial):
             raise OSError("Partial serial write; submission outcome unknown")
         return written
 
-    def recv_match(self, **kwargs):
-        # MavlinkSerialPort._recv requests one nonempty SERIAL_CONTROL message.
-        # Supply one poll with production filtering; its read() decodes the text.
-        message = self.owner.receive(self.owner.deadline)
-        if (message is not None and message.get_type() == "SERIAL_CONTROL"
-                and (message.get_srcSystem(), message.get_srcComponent()) == self.owner.target
-                and message.device == self.owner.port and 0 < message.count <= 70):
-            return message
-        return None
-
 
 class UsbShell(MavlinkSerialPort):
     def __init__(self, endpoint, deadline, diagnostic):
@@ -67,18 +67,21 @@ class UsbShell(MavlinkSerialPort):
         self.mav = None
         try:
             self.remaining(deadline)
-            self.mav = _ProductionSerial(endpoint, self)
+            self.mav = self.open_connection(endpoint)
             self.heartbeat()
         except BaseException:
             if self.mav is not None:
                 self.mav.close()
             raise
 
+    def open_connection(self, endpoint):
+        return _ProductionSerial(endpoint, self)
+
     @staticmethod
     def remaining(deadline):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError("USB shell deadline expired")
+            raise TimeoutError("MAVLink shell deadline expired")
         return remaining
 
     def write(self, data, deadline):

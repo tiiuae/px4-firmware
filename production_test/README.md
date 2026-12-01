@@ -4,6 +4,13 @@ Stage 3 adds `uut_command.py`, the JSON entry point for the identity pilot.
 The existing `run_command.py`, shell client and Stage 2 development scripts
 retain their text/echo-marker behavior. See the Stage 3 instructions below.
 
+Stage 5 adds configurable UDP/Ethernet transport to the same JSON entry point.
+See [STAGE5.md](STAGE5.md) for Ethernet setup, commands and hardware qualification.
+`udp_shell.py` shares the USB adapter's shell framing, readiness and target/device
+filtering. It uses a nonblocking UDP socket pinned to the configured DUT IP/port,
+propagates send errors and never reconnects or resends a submitted command.
+USB remains the default when `transport` is omitted from existing configuration.
+
 `usb_shell.py` adapts `MavlinkSerialPort` from the unchanged upstream
 `mavlink_shell.py`. The upstream methods construct/fragment SERIAL_CONTROL
 requests, decode shell text and release the shell. The adapter supplies a
@@ -85,7 +92,8 @@ to the actual USB shell endpoint, such as `/dev/ttyACM2` or `COM3`. The example
 port is not a default or discovery rule. Fixture selection belongs to TestStand.
 The runner selects the PX4 heartbeat system/component on that endpoint, then
 accepts only its device-10 SERIAL_CONTROL traffic. It never queries identity
-automatically, opens a network endpoint or reconnects after loss.
+automatically or reconnects after loss. This USB configuration never opens a
+network endpoint; Ethernet requires explicit `"transport": "udp"` configuration.
 
 The runner automatically creates its state directory and parent directories on
 the first call. No manual folder creation or administrator privileges are needed
@@ -109,7 +117,7 @@ Run all station calls under one OS account so they share the counter and locks.
 Different accounts have separate defaults; deployments requiring multiple
 accounts to share one UUT must explicitly configure the same writable directory
 and file permissions. Creation/access failures still produce `COUNTER_STATE_ERROR`
-before USB submission. Use a local filesystem supporting OS locks, atomic
+before command submission. Use a local filesystem supporting OS locks, atomic
 replacement and flushes. Keep the source/virtual environment read-only
 after installation if desired. Configuration is always resolved beside the
 actual entry-point script, independent of the working directory.
@@ -206,7 +214,8 @@ unknown; closing USB does not cancel firmware. TestStand owns any subsequent
 action. There is no persistent recovery flag, result query or automatic retry.
 Counter reuse follows the accepted Q05 assumptions; finite IDs do not prove
 freshness after state loss. Stage 4 qualification and its completion gate are
-documented in [STAGE4.md](STAGE4.md). Stop after Stage 4; Stage 5 needs a new request.
+documented in [STAGE4.md](STAGE4.md). Stage 5 Ethernet implementation was
+subsequently authorized; its separate qualification is in [STAGE5.md](STAGE5.md).
 
 ## Legacy text runner
 

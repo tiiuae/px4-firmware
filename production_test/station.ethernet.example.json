@@ -1,0 +1,9 @@
+{
+  "transport": "udp",
+  "port": "udpin:192.168.202.254:14540",
+  "dut_ip": "192.168.202.1",
+  "dut_port": 14541,
+  "connect_timeout_ms": 1000,
+  "exec_timeout_ms": 10000,
+  "response_margin_ms": 500
+}
