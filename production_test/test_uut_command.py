@@ -256,6 +256,33 @@ class StationTests(unittest.TestCase):
         with state.station_lock(self.directory / "uut.lock"):
             pass
 
+    def test_state_recovery_and_wrap_through_actual_exchange(self):
+        path = self.directory / "counter.txt"
+        for saved, identity, next_id in ((None, "0000", b"0001\n"),
+                                        (b"corrupt", "0000", b"0001\n"),
+                                        (b"ffff\n", "ffff", b"0000\n"),
+                                        (b"0000\n", "0000", b"0001\n")):
+            with self.subTest(saved=saved):
+                if saved is not None:
+                    path.write_bytes(saved)
+                result = uut.run("prodtest ver", self.config, self.diagnostics,
+                                 self.fake(frame(identity) + "saluki>"))
+                self.assertEqual(result["status"], "OK")
+                self.assertEqual(len(self.writes), 1)
+                self.assertIn(f"--request-id {identity} ", self.writes[0])
+                self.assertEqual(path.read_bytes(), next_id)
+                self.assertTrue(self.closed)
+
+    def test_firmware_busy_is_preserved_and_does_not_queue_or_resend(self):
+        result = uut.run("prodtest ver", self.config, self.diagnostics,
+                         self.fake(frame(status="BUSY", output=None,
+                                         message="Operation already active") + "saluki>"))
+        self.assertEqual(result, uut.failure("BUSY", "Operation already active"))
+        self.assertEqual(len(self.writes), 1)
+        self.assertTrue(self.closed)
+        with state.station_lock(self.directory / "uut.lock"):
+            pass
+
     def test_failure_consumes_id_without_resend(self):
         for phase, expected in (("open", "CONNECT_ERROR"), ("ready", "CONNECT_TIMEOUT"),
                                 ("write", "LINK_LOST"), ("read", "LINK_LOST"),

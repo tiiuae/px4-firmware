@@ -41,7 +41,9 @@ production stations, copy the project including those files and run
 is retained as a reference for the original copied dependency versions.
 
 The JSON interface uses a separate Python process, with stdout/stderr and its
-exit code captured by TestStand. Adapter configuration is outside this stage.
+exit code captured by TestStand. The [Stage 4 qualification guide](STAGE4.md)
+defines the external-consumer contract, expected-failure capture and remaining
+Windows/EVK checks. Actual TestStand sequence implementation is outside scope.
 
 ## Stage 3 JSON runner: installation and validation
 
@@ -203,8 +205,8 @@ Every invocation submits at most once and closes USB/releases locks on exit.
 unknown; closing USB does not cancel firmware. TestStand owns any subsequent
 action. There is no persistent recovery flag, result query or automatic retry.
 Counter reuse follows the accepted Q05 assumptions; finite IDs do not prove
-freshness after state loss. This completes Stage 3 implementation only: stop
-for user validation before Stage 4.
+freshness after state loss. Stage 4 qualification and its completion gate are
+documented in [STAGE4.md](STAGE4.md). Stop after Stage 4; Stage 5 needs a new request.
 
 ## Legacy text runner
 

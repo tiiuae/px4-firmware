@@ -71,6 +71,27 @@ class RepeatedCliTests(unittest.TestCase):
         self.assertEqual(run.call_count, 2)
         self.assertIn("Output changed", stderr)
 
+    def test_expected_failure_is_single_shot_with_strict_exit_and_payload(self):
+        value = {"status": "LINK_LOST", "command_exit_code": None,
+                 "output": None, "message": "outcome unknown"}
+        diagnostic = "status=LINK_LOST elapsed_ms=25.0\n"
+        failed = subprocess.CompletedProcess([], 1, json.dumps(value) + "\n", diagnostic)
+        code, stdout, stderr, run = self.run_main(
+            ["--rounds", "1", "--expect-status", "LINK_LOST"], return_value=failed)
+        self.assertEqual(code, 0, stderr)
+        run.assert_called_once()
+        self.assertIn("no production PASS implied", stdout)
+        self.assertIn("Process overhead estimate", stdout)
+        for changes, exit_code in (({}, 0), ({"output": "partial"}, 1),
+                                    ({"message": ""}, 1), ({"message": "x" * 513}, 1),
+                                    ({"command_exit_code": 0}, 1), ({"status": "OK"}, 1)):
+            with self.subTest(changes=changes, exit_code=exit_code), self.assertRaises(ValueError):
+                smoke.check_response(json.dumps(value | changes), diagnostic, exit_code, "LINK_LOST")
+        code, _, _, run = self.run_main(
+            ["--rounds", "1", "--expect-status", "CONNECT_TIMEOUT"], return_value=failed)
+        self.assertEqual(code, 1)
+        run.assert_called_once()
+
     def test_timeout_logs_partial_response_and_never_resends(self):
         timeout = subprocess.TimeoutExpired(["fixture"], 0.1, output=b'{"status":', stderr=b"partial diagnostic")
         code, stdout, stderr, run = self.run_main(["--rounds", "100", "--process-timeout", "0.1"],
@@ -100,6 +121,7 @@ class RepeatedCliTests(unittest.TestCase):
 
     def test_invalid_arguments_never_launch_a_process(self):
         for args in (["--rounds", "0"], ["--rounds", "60001"],
+                     ["--expect-status", "LINK_LOST"],
                      ["--process-timeout", "0"], ["--process-timeout", "nan"]):
             with self.subTest(args=args), patch.object(smoke.subprocess, "run") as run, patch("sys.stderr", io.StringIO()):
                 with self.assertRaises(SystemExit) as caught:
@@ -124,8 +146,8 @@ class RepeatedCliTests(unittest.TestCase):
                 "print(json.dumps({'status':'OK','command_exit_code':None,'output':'fixture'}))\n"
                 "print('status=OK elapsed_ms=0.1', file=sys.stderr)\n", encoding="utf-8")
             stdout = io.StringIO()
-            with patch.object(smoke, "ENTRYPOINT", entrypoint), patch("sys.stdout", stdout):
-                self.assertEqual(smoke.main(["--rounds", "2"]), 0)
+            with patch("sys.stdout", stdout):
+                self.assertEqual(smoke.main(["--rounds", "2", "--entrypoint", str(entrypoint)]), 0)
             calls = (directory / "calls.txt").read_text().splitlines()
             self.assertEqual(len(calls), 2)
             self.assertNotEqual(calls[0], calls[1])
