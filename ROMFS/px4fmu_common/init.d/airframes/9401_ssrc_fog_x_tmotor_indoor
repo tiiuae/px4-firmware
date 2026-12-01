@@ -31,8 +31,8 @@ param set-default NAV_ACC_RAD 0.5
 # Set height acceptance radius to 0.3m
 param set-default NAV_MC_ALT_RAD 0.3
 
-# Enable LL40LS in i2c and use that as main height source for EKF
-param set-default EKF2_HGT_REF 2
+# Use mocap GPS as the height reference and enable LL40LS I2C range aiding
+param set-default EKF2_HGT_REF 1
 param set-default SENS_EN_LL40LS 2
 param set-default EKF2_RNG_CTRL 2
 
