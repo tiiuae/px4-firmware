@@ -1,4 +1,17 @@
-# Production test command runner
+# Production test command runners
+
+Stage 3 adds `uut_command.py`, the JSON entry point for the identity pilot.
+The existing `run_command.py`, shell client and Stage 2 development scripts
+retain their text/echo-marker behavior. See the Stage 3 instructions below.
+
+`usb_shell.py` adapts `MavlinkSerialPort` from the unchanged upstream
+`mavlink_shell.py`. The upstream methods construct/fragment SERIAL_CONTROL
+requests, decode shell text and release the shell. The adapter supplies a
+pymavlink serial connection with automatic reconnection disabled, propagates
+write errors, enforces production deadlines, filters the selected target/device
+and checks shell readiness. It supplies its own constructor because the upstream
+constructor enables reconnection and performs its own relative heartbeat wait.
+No separate shell packet encoder/decoder is maintained in the adapter.
 
 This folder is a standalone uv project. The parent
 `px4-firmware/pyproject.toml` explicitly excludes `production_test` from its
@@ -17,11 +30,9 @@ uv run python -c "import sys; print(sys.prefix)"
 In this checkout, the last command should print
 `/home/jouko/work/wa/px4-firmware/production_test/.venv`.
 
-The project uses Python **3.14.x**: `.python-version` selects 3.14, while
-`requires-python = ">=3.14,<3.15"` prevents switching to another minor version.
-Patch releases within 3.14 are allowed. uv downloads a suitable interpreter
-if needed. `uv sync` recreates an existing environment if its Python version
-is incompatible with this constraint.
+The project selects exactly **Python 3.15.0** in `.python-version` and
+`requires-python`. uv downloads the interpreter if needed. `uv sync` recreates
+an incompatible environment. The lockfile includes the selected Python version.
 
 Dependencies are declared in `pyproject.toml`. The first `uv sync` generates
 `uv.lock`; commit it alongside `pyproject.toml` and `.python-version`. On
@@ -29,8 +40,173 @@ production stations, copy the project including those files and run
 `uv sync --locked` to install the locked dependencies. `requirements.txt`
 is retained as a reference for the original copied dependency versions.
 
-For TestStand's Python adapter, ensure your installation supports Python 3.14
-and select the matching architecture.
+The JSON interface uses a separate Python process, with stdout/stderr and its
+exit code captured by TestStand. Adapter configuration is outside this stage.
+
+## Stage 3 JSON runner: installation and validation
+
+Copy this directory (including `uv.lock`, `pyproject.toml`, `.python-version`
+and the Python sources) to any installation directory. Do not copy `.venv`;
+create it on the destination. Run these commands inside that directory:
+
+```sh
+uv sync --locked
+uv run --locked python --version
+uv run --locked python -c "import serial; from pymavlink.dialects.v20 import common; print('USB dependencies OK')"
+uv run --locked python -m unittest discover -s . -t .. -p 'test_*.py'
+```
+
+The version must be `Python 3.15.0`. The tests need no board. They cover the
+actual runner, stable OS locks, persistent allocation/recovery/wrap, failed
+state saves, strict framing/schema/limits, duplicate/conflicting replies,
+deadline failures, single submission, target/device filtering and SERIAL_CONTROL
+fragmentation. Linux additionally runs a relocated CLI against pyserial on a
+pseudo-terminal with a simulated board and the real pymavlink codec. Windows
+skips the POSIX pseudo-terminal and POSIX replace-fault cases; it exercises its
+own OS locking/counter path through the other tests. Keep this directory named
+`production_test` when running the repository tests, which import that package.
+
+Python 3.15.0 and all four locked dependencies installed successfully in the
+Linux execution container; `pymavlink==2.4.50` was built from its source package.
+The Windows dependency plan resolves, but Windows installation and execution
+must still be validated on Windows 11. If installation fails there, retain the
+full error; do not silently change Python or dependency versions.
+
+Create local configuration beside `uut_command.py` (it is ignored by Git):
+
+```sh
+cp station.example.json station.json
+```
+
+On PowerShell, use `Copy-Item station.example.json station.json`. Edit `port`
+to the actual USB shell endpoint, such as `/dev/ttyACM2` or `COM3`. The example
+port is not a default or discovery rule. Fixture selection belongs to TestStand.
+The runner selects the PX4 heartbeat system/component on that endpoint, then
+accepts only its device-10 SERIAL_CONTROL traffic. It never queries identity
+automatically, opens a network endpoint or reconnects after loss.
+
+The runner automatically creates its state directory and parent directories on
+the first call. No manual folder creation or administrator privileges are needed
+with the defaults:
+
+- Ubuntu: `$XDG_STATE_HOME/rt1189-production-test` if `XDG_STATE_HOME` is an
+  absolute path; otherwise `~/.local/state/rt1189-production-test`.
+- Windows 11: `%LOCALAPPDATA%\rt1189\ProductionTest`, falling back to
+  `<user-home>\AppData\Local\rt1189\ProductionTest` if `LOCALAPPDATA` is unset or
+  is not absolute.
+
+You may set `"state_dir"` to an absolute writable directory in `station.json`;
+the runner creates this directory automatically too. Existing explicit settings
+are preserved; directories/counters are not silently migrated. These defaults
+replace the earlier `/var/lib` and `%PROGRAMDATA%` locations that could require
+administrator setup. To use the new default, omit `state_dir` from the config.
+If an existing override already matches the default, omitting it preserves the
+same counter.
+
+Run all station calls under one OS account so they share the counter and locks.
+Different accounts have separate defaults; deployments requiring multiple
+accounts to share one UUT must explicitly configure the same writable directory
+and file permissions. Creation/access failures still produce `COUNTER_STATE_ERROR`
+before USB submission. Use a local filesystem supporting OS locks, atomic
+replacement and flushes. Keep the source/virtual environment read-only
+after installation if desired. Configuration is always resolved beside the
+actual entry-point script, independent of the working directory.
+
+With the Stage 2 firmware already flashed, wait for USB enumeration and close
+other shell clients. Run from the installation directory:
+
+```sh
+uv run --locked python uut_command.py --command "prodtest ver" > result.json 2> diagnostics.txt
+echo $?
+cat result.json
+```
+
+On Windows PowerShell:
+
+```powershell
+uv run --locked python uut_command.py --command "prodtest ver" > result.json 2> diagnostics.txt
+$LASTEXITCODE
+Get-Content result.json
+```
+
+Expected: exit `0` and exactly one JSON line, for example:
+
+```json
+{"status":"OK","command_exit_code":null,"output":"PX4GUID: <actual-guid>\n"}
+```
+
+Compare the returned text with a separately requested manual `ver px4guid`.
+The runner preserves opaque output and does not extract/accept a GUID.
+Repeat the JSON invocation a few times. `diagnostics.txt` records the allocated
+ID, wire command, selected target, phase and elapsed time; the state directory's
+`counter.txt` stores the **next** four-digit lowercase hex ID plus LF. Each
+invocation consumes an ID before connection/submission, including failures.
+Only `--command "prodtest ver"` is supported; caller IDs/timeouts, diagnostics
+flags, shell operators, newlines/NUL and other operations are rejected.
+
+For a relocation check, use the absolute `.venv/bin/python` (Windows:
+`.venv\Scripts\python.exe`) and absolute `uut_command.py` paths from a different
+working directory. The result/config/state behavior must remain the same.
+TestStand should also call that explicit installed interpreter/script pair;
+`uv` is an installation/development tool, not a required per-step launcher.
+
+Disconnect USB before a call: expect exit `1`, one JSON failure and no command
+submission. A missing port normally gives `CONNECT_ERROR` immediately; an open
+but silent/unready port gives `CONNECT_TIMEOUT` under the shared 1000 ms
+connection budget. An invalid command gives `INVALID_COMMAND` before state or
+USB access. Reconnect, wait for enumeration and make a new explicit call.
+These are user validation instructions; no hardware calls are run by the host
+tests. Wider EVK fault/latency qualification remains Stage 4.
+
+`station.json` allows only `port`, optional absolute `state_dir`, and these
+positive uint32 millisecond values:
+
+| Setting | Default | Scope |
+| --- | ---: | --- |
+| `connect_timeout_ms` | 1000 | Port open, heartbeat and shell prompt together |
+| `exec_timeout_ms` | 10000 | Firmware operation; injected into the wire request |
+| `response_margin_ms` | 500 | Additional allowance for final response/prompt |
+
+Deadlines are monotonic absolute times; traffic never extends them. Successful
+calls return immediately after a complete matching result and subsequent prompt.
+The default protocol allowances total 11.5 seconds. Python startup/import,
+state I/O, OS scheduling and serial open/close add overhead; OS/filesystem calls
+are not preempted, so this is not a guaranteed wall-clock process bound.
+Measure it on each station before setting the external process timeout.
+
+Every operational failure returns exit `1`, null output/child status and a
+bounded `message`. API A omits the firmware ID/version. The parser rejects
+duplicate keys, nonfinite numbers, invalid types/statuses and malformed matching
+results. It ignores other valid IDs, accepts identical duplicate results and
+rejects conflicting matches observed before the prompt boundary. It requires LF
+to complete a result line, normalizes only ANSI CSI and the known `saluki>`
+prefix, and never treats a prompt or echoed command as a result.
+
+The raw payload limit is 4096 UTF-8 bytes. The encoded physical-line bound is
+25088 bytes (six times the raw allowance plus 512 bytes for framing); this
+implements Q07a's selected worst-case escaping allowance. The current firmware
+identity frame is independently bounded to 512 bytes. Host diagnostics retain
+8192 bytes with an explicit truncation notice and escape control characters on
+stderr. Exceeding receive limits is a protocol failure, never partial success.
+
+`uut.lock` protects the entire station transaction; `counter.lock` protects
+allocation. Both locks are nonblocking and their files remain permanently in
+place. A competing process returns `BUSY`. Counter updates use a same-directory
+temporary file, flush/fsync, then atomic replacement (with directory fsync on
+Linux; write-through replacement on Windows). Missing/invalid state initializes
+at `0000`; `ffff` wraps to `0000`. Actual state/lock I/O failures return
+`COUNTER_STATE_ERROR` without submission. Tests exercise these transitions in
+isolated temporary state, so there is no need to modify live station state.
+
+Every invocation submits at most once and closes USB/releases locks on exit.
+`RESULT_TIMEOUT`/`LINK_LOST` after possible submission mean the outcome is
+unknown; closing USB does not cancel firmware. TestStand owns any subsequent
+action. There is no persistent recovery flag, result query or automatic retry.
+Counter reuse follows the accepted Q05 assumptions; finite IDs do not prove
+freshness after state loss. This completes Stage 3 implementation only: stop
+for user validation before Stage 4.
+
+## Legacy text runner
 
 Run through uv without activating the environment:
 
