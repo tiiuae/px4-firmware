@@ -18,15 +18,16 @@ depends on MODULES_MAVLINK && DRIVERS_UAVCAN
 	---help---
 		Expose UAVCAN parameters over Mavlink.
 
-config MAVLINK_USB_HEARTBEAT_RATE
-	int "USB heartbeat rate (Hz)"
+config MAVLINK_SHELL_HEARTBEAT_RATE
+	int "USB and UDP heartbeat rate (Hz)"
 	depends on MODULES_MAVLINK
 	range 1 1000
 	default 1
 	help
-		Initial heartbeat rate for USB CDC-ACM MAVLink instances. Applies each
-		time an instance starts, including after USB cable reconnection.
-		Other MAVLink transports retain their 1 Hz default.
+		Initial heartbeat rate for USB CDC-ACM and UDP MAVLink instances.
+		Applies each time an instance starts, including after USB cable
+		reconnection. Includes simulator UDP instances. Other serial
+		transports retain their 1 Hz default.
 
 menuconfig USER_MAVLINK
 	bool "mavlink running as userspace module"

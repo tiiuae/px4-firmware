@@ -2332,8 +2332,12 @@ Mavlink::task_main(int argc, char *argv[])
 	/* add default streams depending on mode */
 	if (_mode != MAVLINK_MODE_IRIDIUM) {
 
-		/* Constant-rate stream: USB may use a board-selected startup rate. */
-		const float heartbeat_rate = _is_usb_uart ? static_cast<float>(CONFIG_MAVLINK_USB_HEARTBEAT_RATE) : 1.0f;
+		/* Constant-rate stream: USB and UDP share a board-selected startup rate. */
+		bool use_shell_heartbeat_rate = _is_usb_uart;
+#if defined(MAVLINK_UDP)
+		use_shell_heartbeat_rate |= (get_protocol() == Protocol::UDP);
+#endif
+		const float heartbeat_rate = use_shell_heartbeat_rate ? static_cast<float>(CONFIG_MAVLINK_SHELL_HEARTBEAT_RATE) : 1.0f;
 		configure_stream("HEARTBEAT", heartbeat_rate);
 
 		/* STATUSTEXT stream */

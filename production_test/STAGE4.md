@@ -34,7 +34,10 @@ changes. Close other USB shell clients before running the JSON commands.
 - [x] **2. Save the manual reference.** In the EVK shell, run `ver px4guid`,
   `prodtest status` and `mavlink status streams`. Save their output as
   `stage4-manual.txt`. Confirm status is usable and USB heartbeat is **10 Hz**
-  while Ethernet heartbeat is **1 Hz**. Record the flashed image/revision.
+  while Ethernet heartbeat is **1 Hz** on the original Stage 4 image. The later
+  shared heartbeat setting selects **10 Hz for both USB and Ethernet** in new
+  production-test builds; use that expectation when qualifying the new image.
+  Record the flashed image/revision.
   Close the shell afterward.
 
 - [x] **3. Check 100 reads from another working directory.** In the same host

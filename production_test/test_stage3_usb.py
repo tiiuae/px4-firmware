@@ -76,7 +76,7 @@ def run_batch(args, emit):
     emit(f"Station configuration: {entrypoint.with_name('station.json')}")
     emit(f"Working directory: {Path.cwd()}")
     emit(f"Expected operational status: {args.expect_status}")
-    emit(f"Rounds: {args.rounds}; fresh process/USB connection per round; no added delay")
+    emit(f"Rounds: {args.rounds}; fresh process/transport connection per round; no added delay")
     emit(f"Harness process timeout: {args.process_timeout:g} s per call")
     emit("Runner elapsed excludes Python startup and final output; host elapsed includes the whole child process.")
     host_times, runner_times, overhead_times = [], [], []
