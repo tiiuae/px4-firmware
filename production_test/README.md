@@ -1,5 +1,54 @@
 # Production test command runners
 
+## Firmware targets and board ownership
+
+Production-test development uses `ssrc_imxrt1180-evk_prodtest` on the evaluation
+kit. `ssrc_salukini_prodtest` remains available for final-product integration.
+The corresponding `*_default` targets retain the normal PX4 flight configuration.
+Production firmware is the reduced hardware-test image; product firmware is the
+normal flight configuration.
+
+Build through the existing Docker workflow from the repository root:
+
+```sh
+./build.sh bin-imxrt1180-evk-prodtest imxrt1180-evk_prodtest
+./build.sh bin-salukini-prodtest salukini_prodtest
+```
+
+The local `build-functions.txt` helper also accepts `px4build imxrt1180-evk_prodtest`
+and `px4build salukini_prodtest` after sourcing it. That helper is locally ignored;
+the commands above use tracked scripts. Every successful helper build creates
+executable `f.sh` in the repository root for the selected artifact. Run it to
+execute the certificate command followed by upload; upload stops if the first
+command fails. The script works from any directory. The helper removes any
+previous `f.sh` before starting a build and recreates it only after success, so a
+failed build leaves no upload script. With the ARM/PX4 toolchain already
+installed, the direct Make targets are `make ssrc_imxrt1180-evk_prodtest` and
+`make ssrc_salukini_prodtest`.
+
+Each board owns its `prodtest.px4board`, `nuttx-config/prodtest/defconfig` and
+hardware/startup files. The parent repository shares `src/modules/prodtest`,
+`ROMFS/prodtest` and this Python project. The shared ROMFS uses the selected
+board's `rc.board_sensors`; its GUID API links against that board's architecture
+library. No board-specific Python runner or duplicate GUID command is required.
+
+For every future production-test change, record whether it applies to shared
+code, both board profiles, EVK only or Salukini only. Update both profiles when
+applicable and document intentional hardware differences. Commit changed board
+files in their respective submodule repositories before updating the parent
+repository pointers. CI includes both production-test builds as build-only
+artifacts, alongside the existing product builds.
+
+Historical Stage 1–5 EVK evidence used the Salukini build configuration. It does
+not qualify the new EVK target. Verify boot, GUID/manual status, repeated USB
+sessions, UDP identity and heartbeat rates on a rebuilt EVK image. Final Salukini
+hardware and Windows/TestStand qualification remain separate. The existing EVK
+`flash.sh` still points at a Salukini default artifact; do not use it as an EVK
+production-test upload recipe. Confirm the EVK bootloader/upload workflow before
+flashing. This port preserves existing bootloader metadata and binaries.
+
+## Runner overview
+
 Stage 3 adds `uut_command.py`, the JSON entry point for the identity pilot.
 The existing `run_command.py`, shell client and Stage 2 development scripts
 retain their text/echo-marker behavior. See the Stage 3 instructions below.

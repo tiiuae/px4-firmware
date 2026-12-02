@@ -37,7 +37,7 @@ fi
 # Use RAM storage so USB shell access does not depend on an SD card.
 dataman start -r
 
-# Match Salukini's default Ethernet addressing and MAVLink peer/ports.
+# Match the Salukini and imxrt1180-evk default Ethernet addressing and peer/ports.
 # Parameters have been imported above, so netconfig uses the stored MAV IDs.
 if netconfig init
 then

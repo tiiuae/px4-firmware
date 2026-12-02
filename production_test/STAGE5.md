@@ -17,8 +17,13 @@ The implementation uses Python sockets and supports Windows 11; native Windows
 installation, socket behavior and execution remain unverified until a station
 is available. The runner itself does not require firmware changes. The subsequent
 shared heartbeat change selects `CONFIG_MAVLINK_SHELL_HEARTBEAT_RATE=10` for USB
-and UDP in `salukini_prodtest`. Rebuild with `px4build salukini_prodtest` and flash
-through the established workflow to make the Ethernet 10 Hz rate persistent.
+and UDP in both `imxrt1180-evk_prodtest` and `salukini_prodtest`. For EVK
+development, rebuild with `px4build imxrt1180-evk_prodtest`; retain
+`px4build salukini_prodtest` for Salukini. See the
+[firmware build instructions](README.md#firmware-targets-and-board-ownership).
+Flash through the matching board's verified workflow to make the Ethernet
+10 Hz rate persistent. The earlier EVK evidence used the Salukini configuration;
+the new EVK target requires its own regression record.
 Other builds default to 1 Hz; non-USB serial links retain 1 Hz. Preserve the
 running image's version/hash in hardware evidence.
 

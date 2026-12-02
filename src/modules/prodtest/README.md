@@ -136,19 +136,22 @@ remains a later stage.
 
 ## Build configuration and shell lifecycle
 
-The production board configuration is
-`boards/ssrc/salukini/nuttx-config/prodtest/defconfig`. It matches the existing
-`nuttx-config/nsh/defconfig` except for:
+The production board configurations are
+`boards/ssrc/imxrt1180-evk/nuttx-config/prodtest/defconfig` and
+`boards/ssrc/salukini/nuttx-config/prodtest/defconfig`. Each matches its own
+board's `nuttx-config/nsh/defconfig` except for:
 
 ```text
 CONFIG_FDCLONE_STDIO=y
 ```
 
-The existing board-label selection automatically chooses it for
-`ssrc_salukini_prodtest`. This change is scoped to the production-test variant;
-other Salukini/NXP93 configurations have not been changed by this refactor.
-The board directory is a Git submodule, so preserve that file in the board
-repository when committing the complete implementation.
+The existing board-label selection automatically chooses the corresponding
+file for `ssrc_imxrt1180-evk_prodtest` or `ssrc_salukini_prodtest`. The stdio
+inheritance setting is scoped to the production-test variants. Both board
+directories are Git submodules; preserve each configuration in its own board
+repository when committing the complete implementation. See the
+[runner build instructions](../../../production_test/README.md#firmware-targets-and-board-ownership)
+for board ownership and qualification requirements.
 
 The descriptor flag restricts task inheritance to stdin/stdout/stderr. This
 prevents the MAVLink shell from inheriting the host-side writer of its own input
@@ -192,7 +195,8 @@ refactored image.
 ## Optional development leak and stack monitoring
 
 `CONFIG_PRODTEST_LEAK_DIAGNOSTICS` remains enabled by default on NuttX. Set this in
-`boards/ssrc/salukini/prodtest.px4board` and rebuild to remove its source and output:
+the selected board's `prodtest.px4board` (EVK or Salukini) and rebuild to remove
+its source and output:
 
 ```text
 CONFIG_PRODTEST_LEAK_DIAGNOSTICS=n
@@ -221,8 +225,8 @@ The diagnostic suffix is also printed on `GUID_READ_FAILED`.
 | `stack_free_bytes` | Allocated size minus high-water usage, saturated at zero |
 
 Stack measurements use the same `CONFIG_PRODTEST_LEAK_DIAGNOSTICS` flag. They
-require `CONFIG_STACK_COLORATION=y`, already enabled in the Salukini production
-configuration. Without coloration, or if the current task's TCB cannot be found,
+require `CONFIG_STACK_COLORATION=y`, already enabled in both production-test
+configurations. Without coloration, or if the current task's TCB cannot be found,
 the output is `stack_monitoring=unavailable` instead of numeric stack fields.
 No additional task is created. The measurement is made in the live command task,
 so it remains available even though the task disappears when the command ends.
@@ -284,7 +288,7 @@ assessed from that log. Rebuild and capture a fresh log to verify those fields.
 
 ## Production USB and Ethernet heartbeat
 
-The Salukini production-test overlay selects
+The EVK and Salukini production-test overlays select
 `CONFIG_MAVLINK_SHELL_HEARTBEAT_RATE=10` (renamed from the USB-only option).
 Each USB CDC-ACM and UDP MAVLink instance starts with a 10 Hz heartbeat,
 including when USB is attached after boot or reattached
@@ -295,7 +299,8 @@ they override the option. Non-USB serial links retain their 1 Hz default.
 The upstream Python shell client is unchanged. No separate configuration task,
 readiness polling or post-start stream command is needed.
 
-After rebuilding with `px4build salukini_prodtest` and flashing, run
+After rebuilding with `px4build imxrt1180-evk_prodtest` for the EVK, or
+`px4build salukini_prodtest` for Salukini, and flashing the matching image, run
 `mavlink status streams` on the debug UART. Confirm `HEARTBEAT 10.00 (10.000)`
 for both USB and Ethernet instances. Repeat after reboot, with cables attached at
 boot, attached after boot, and disconnected/reconnected. Verify the rate again
@@ -355,8 +360,9 @@ work notes rather than retaining unused production code.
 
 ## Board verification and repeat-test script
 
-Build using `px4build salukini_prodtest` from the host shell where the function
-from `build-functions.txt` is defined. Flash/reset the board and confirm the new
+Build using `px4build imxrt1180-evk_prodtest` for the EVK or
+`px4build salukini_prodtest` for Salukini from the host shell where the function
+from `build-functions.txt` is defined. Flash/reset the matching board and confirm the new
 generated configuration enables `CONFIG_FDCLONE_STDIO` without parent/child
 retention. Compare the GUID with `ver px4guid`, check `prodtest status`, and
 repeat connections while watching shell/memory figures. Stack and timing
