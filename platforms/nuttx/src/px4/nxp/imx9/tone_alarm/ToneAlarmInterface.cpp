@@ -43,30 +43,31 @@
 #include <nuttx/timers/pwm.h>
 #include <nuttx/spinlock.h>
 
-#ifndef TONE_ALARM_PWM_OUT_PATH
-#define TONE_ALARM_PWM_OUT_PATH "/dev/pwmX";
-#endif
-
 #define TONE_ALARM_PWM_DUTY 50
 
 namespace ToneAlarmInterface
 {
 
-int pwm_fd = 0;
+static int pwm_fd = -1;
 spinlock_t lock;
 
 void init()
 {
-	/* Open the PWM devnode */
+#ifdef TONE_ALARM_PWM_OUT_PATH
 	pwm_fd = open(TONE_ALARM_PWM_OUT_PATH, O_RDONLY);
 
 	if (pwm_fd < 0) {
-		PX4_ERR("failed to open file %s\n", TONE_ALARM_PWM_OUT_PATH);
+		PX4_ERR("failed to open %s: %d", TONE_ALARM_PWM_OUT_PATH, errno);
 	}
+#endif
 }
 
 hrt_abstime start_note(unsigned frequency)
 {
+	if (pwm_fd < 0) {
+		return 0;
+	}
+
 	hrt_abstime time_started = 0;
 
 	struct pwm_info_s pwm;
@@ -98,7 +99,7 @@ hrt_abstime start_note(unsigned frequency)
 
 void stop_note()
 {
-	if (ioctl(pwm_fd, PWMIOC_STOP, 0) < 0) {
+	if (pwm_fd >= 0 && ioctl(pwm_fd, PWMIOC_STOP, 0) < 0) {
 		PX4_ERR("PWMIOC_STOP failed: %d\n", errno);
 	}
 }
