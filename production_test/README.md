@@ -200,8 +200,59 @@ Repeat the JSON invocation a few times. `diagnostics.txt` records the allocated
 ID, wire command, selected target, phase and elapsed time; the state directory's
 `counter.txt` stores the **next** four-digit lowercase hex ID plus LF. Each
 invocation consumes an ID before connection/submission, including failures.
-Only `--command "prodtest ver"` is supported; caller IDs/timeouts, diagnostics
-flags, shell operators, newlines/NUL and other operations are rejected.
+`--command` is forwarded generically: the runner does not maintain a list of
+operation names or interpret operation arguments. It appends one request ID and
+the configured execution timeout to the supplied command string, then uses the
+same transport and result parser for every operation. For example:
+
+```sh
+uv run --locked python uut_command.py --command "prodtest pwm 1500"
+uv run --locked python uut_command.py --command "prodtest pwm 0"
+uv run --locked python uut_command.py --command "prodtest pwm off"
+```
+
+Override the execution timeout for one invocation with a separate script option:
+
+```sh
+uv run --locked python uut_command.py --command "prodtest pwm 2000" --timeout-ms 5000
+```
+
+`--timeout-ms` accepts a decimal integer from **1 to 4294967295 milliseconds**.
+When omitted, the runner uses `exec_timeout_ms` from `station.json` (default
+10000 ms). The override changes both the timeout appended to the wire command
+and the host response deadline, which remains execution timeout plus
+`response_margin_ms`. It does not change `connect_timeout_ms`, the response
+margin, PWM output lifetime or the saved station configuration. Put this option
+outside the quoted `--command`; the runner still supplies exactly one wire
+timeout and request ID.
+
+The first command becomes, for example,
+`prodtest pwm 1500 --request-id 002a --timeout-ms 10000`. There are no Python
+handlers per operation. Request IDs/timeouts embedded inside `--command`, malformed quoting,
+shell operators, non-ASCII/control characters and overlong complete wire
+commands are rejected before state/transport access. Application flags such as
+`--diag` are forwarded; the firmware validates them. Leading/trailing spaces
+are trimmed; internal whitespace and quoting are preserved.
+
+The device must implement the tagged result protocol for the supplied command.
+Updated firmware supports `prodtest ver` and `prodtest pwm <0..2000|off>`;
+unsupported framed `prodtest` operations return `UNSUPPORTED_COMMAND`. Existing
+manual commands such as `prodtest status` or `ver px4guid` do not gain tagged
+results merely by passing them through this script: absent a correlated frame,
+the runner reports `RESULT_TIMEOUT`. Use the general shell runner for those
+commands. Rebuild/flash the updated firmware before using PWM through this API.
+
+A successful PWM response reports the setting applied, not an electrical pass.
+The setting remains active across shell disconnection until another PWM command
+or reset. The request timeout bounds execution checks, not the output lifetime;
+a timeout/lost response can leave the requested output applied. No rollback or
+automatic resend is performed.
+
+Firmware status tokens are validated as 1–48 uppercase letters/digits/underscores
+starting with a letter, rather than a per-operation status whitelist. `OK` still
+requires a string output; other statuses require null output and a bounded
+message. The JSON schema, request correlation and host process exit convention
+remain unchanged.
 
 For a relocation check, use the absolute `.venv/bin/python` (Windows:
 `.venv\Scripts\python.exe`) and absolute `uut_command.py` paths from a different
@@ -223,7 +274,7 @@ positive uint32 millisecond values:
 | Setting | Default | Scope |
 | --- | ---: | --- |
 | `connect_timeout_ms` | 1000 | Port open, heartbeat and shell prompt together |
-| `exec_timeout_ms` | 10000 | Firmware operation; injected into the wire request |
+| `exec_timeout_ms` | 10000 | Default firmware operation timeout; overridden per call by the script's `--timeout-ms` |
 | `response_margin_ms` | 500 | Additional allowance for final response/prompt |
 
 Deadlines are monotonic absolute times; traffic never extends them. Successful

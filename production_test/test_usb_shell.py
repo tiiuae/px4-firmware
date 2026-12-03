@@ -82,6 +82,18 @@ class SerialFixture:
 
 
 class UsbTests(unittest.TestCase):
+    def test_non_identity_commands_use_the_same_real_codec_exchange(self):
+        for command in ("prodtest pwm off", "prodtest pwm 1500", "future_module inspect --channel 3"):
+            with self.subTest(command=command):
+                wire = SerialFixture()
+                with patch.object(serial, "Serial", return_value=wire):
+                    result = exchange(command, {"port": "COM3", "connect_timeout_ms": 100,
+                                               "exec_timeout_ms": 100, "response_margin_ms": 50},
+                                      "002a", Diagnostics())
+                self.assertEqual(result["status"], "OK")
+                self.assertEqual(wire.commands, ["", f"{command} --request-id 002a --timeout-ms 100"])
+                self.assertTrue(wire.closed)
+
     def test_upstream_shell_methods_are_used(self):
         wire = SerialFixture()
         original_write = MavlinkSerialPort.write
@@ -91,7 +103,7 @@ class UsbTests(unittest.TestCase):
               patch.object(MavlinkSerialPort, "write", autospec=True, side_effect=original_write) as write,
               patch.object(MavlinkSerialPort, "_recv", autospec=True, side_effect=original_receive) as receive,
               patch.object(MavlinkSerialPort, "close", autospec=True, side_effect=original_close) as close):
-            result = exchange({"port": "COM3", "connect_timeout_ms": 100,
+            result = exchange("prodtest ver", {"port": "COM3", "connect_timeout_ms": 100,
                                "exec_timeout_ms": 100, "response_margin_ms": 50},
                               "002a", Diagnostics())
         self.assertEqual(result["status"], "OK")
@@ -103,7 +115,7 @@ class UsbTests(unittest.TestCase):
         wire = SerialFixture()
         diagnostics = Diagnostics()
         with patch.object(serial, "Serial", return_value=wire) as factory:
-            result = exchange({"port": "COM3", "connect_timeout_ms": 100,
+            result = exchange("prodtest ver", {"port": "COM3", "connect_timeout_ms": 100,
                                "exec_timeout_ms": 100, "response_margin_ms": 50},
                               "002a", diagnostics)
         self.assertEqual(result["status"], "OK")
@@ -172,7 +184,7 @@ class UsbTests(unittest.TestCase):
         with (patch.object(serial, "Serial", return_value=wire) as factory,
               patch.object(wire, "read", side_effect=read)):
             with self.assertRaises(RunnerError) as caught:
-                exchange({"port": "COM3", "connect_timeout_ms": 100,
+                exchange("prodtest ver", {"port": "COM3", "connect_timeout_ms": 100,
                           "exec_timeout_ms": 100, "response_margin_ms": 50},
                          "002a", Diagnostics())
         self.assertEqual(caught.exception.status, "LINK_LOST")

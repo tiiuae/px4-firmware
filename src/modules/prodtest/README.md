@@ -1,4 +1,4 @@
-# Production-test GUID and sensor summary
+# Production-test identity, PWM and sensor summary
 
 `prodtest ver` calls `board_get_px4_guid_formated()` directly in the current
 `prodtest` task. It uses the same public board identity API as `ver px4guid`.
@@ -21,7 +21,16 @@ prodtest ver --request-id 002a --timeout-ms 10000
 @PT_RESULT {"v":1,"id":"002a","status":"OK","command_exit_code":null,"output":"PX4GUID: <board-guid>\n"}
 ```
 
-The two options may appear in either order and must each appear exactly once.
+The same framing also supports PWM, for example:
+
+```text
+prodtest pwm off --request-id 002b --timeout-ms 10000
+@PT_RESULT {"v":1,"id":"002b","status":"OK","command_exit_code":null,"output":"PWM1 restored to pre-test configuration"}
+```
+
+A shared parser removes request metadata before dispatching operation arguments.
+The two metadata options may appear in either order and must each appear
+exactly once.
 IDs are exactly four lowercase hexadecimal digits. Timeouts are decimal integers
 from 1 through 4294967295 milliseconds, with no sign, spaces or suffix. Both
 options are required on the protocol path; no default is silently supplied.
@@ -37,10 +46,11 @@ one. Failure responses have `output:null` and a fixed, bounded `message`.
 
 | Status | Meaning |
 | --- | --- |
-| `OK` | A complete, correctly sized/terminated board API result was obtained within the checked budget. TestStand evaluates the identity. |
-| `INVALID_COMMAND` | Missing, duplicate, invalid or unknown options, or extra positional arguments; board API was not called. |
-| `UNSUPPORTED_COMMAND` | Well-formed protocol options on an operation other than `ver`; board API was not called. |
-| `BUSY` | Another manual or protocol identity invocation owns the operation. No work was queued or started. |
+| `OK` | The requested operation completed within the checked budget. GUID output passed API validation; PWM output describes the applied setting. Hardware acceptance remains with the caller. |
+| `INVALID_COMMAND` | Invalid/missing/duplicate metadata or invalid operation arguments. The requested hardware operation was not started. |
+| `UNSUPPORTED_COMMAND` | Valid metadata on an operation without a framed handler in this build. `ver` and `pwm` are supported. |
+| `BUSY` | Framed operation ownership or PWM resources are busy. No work was queued. |
+| `OPERATION_FAILED` | The PWM backend returned a hardware/configuration error; the message includes its error code. |
 | `GUID_READ_FAILED` | The board API returned an invalid count or termination. This is a direct-API failure, with no fabricated child exit code. |
 | `EXEC_TIMEOUT` | The deadline expired before dispatch, or the direct call/validation returned at or after the deadline. No child or capture resources remain. |
 
@@ -51,8 +61,9 @@ without protocol options retain ordinary CLI usage behavior. `prodtest status`
 continues to accept trailing arguments as before and never becomes a protocol
 operation, even if its arguments look like protocol options.
 
-A shared PX4 atomic ownership flag prevents overlapping identity reads in this flat
-firmware image, including legacy manual reads. Ownership lasts through result
+A shared PX4 atomic ownership flag serializes framed operations and legacy manual
+identity reads in this flat firmware image. PWM also has its own ownership guard
+shared with its manual CLI. Ownership lasts through result
 emission and is released on every ordinary return. Rejected requests do not
 wait to execute. A separate shared output mutex serializes complete protocol
 frames across tasks, including their stdio flushes. This bypasses PX4's short
@@ -60,9 +71,11 @@ raw-log formatting buffer. Transmission may block on stdout and is outside the
 operation budget; it does not establish an upper bound for USB result delivery.
 Unrelated shell/task logging is outside this mutex's control.
 
-The monotonic absolute deadline starts after valid request parsing, before
-ownership acquisition. It is checked before calling the board API and after
-GUID retrieval, validation and payload construction. Deadline expiry takes
+The monotonic absolute deadline starts after metadata/operation selection, before
+ownership acquisition. It is checked before dispatch and after the operation
+returns. For GUID, the final check follows retrieval, validation and payload
+construction. For PWM, it follows the shared PWM request handler; expiry does
+not undo the applied output, and the error message makes this explicit. Deadline expiry takes
 precedence over an invalid board result. No timer is reset, cancellation task
 launched or cleanup allowance added. The selected i.MX RT API uses fixed-count
 register reads and bounded formatting loops; no wait or child lifecycle exists.
@@ -85,12 +98,13 @@ diagnostics. A build with monitoring disabled returns `INVALID_COMMAND` with
 `Diagnostics are disabled in this firmware build.` before reading the GUID.
 Duplicates are malformed requests, also rejected before dispatch.
 
-The JSON result remains unchanged. Following it, an acquired identity request
+The JSON result remains unchanged. Following it, an acquired framed request
 prints a separate line beginning `@PT_DIAG id=002a`, followed by the same comma-
 separated shell/heap/stack fields documented below. The diagnostic line carries
-no operational verdict. Malformed, unsupported and busy requests collect and
-print no diagnostic data. An acquired request reports diagnostics even on GUID
-failure or deadline expiry. The shared output mutex covers each complete
+no operational verdict. Malformed metadata, unsupported operations and requests rejected by the shared
+ownership guard collect no diagnostic data. An acquired request reports
+diagnostics even on operation failure or deadline expiry; this includes PWM
+argument/backend rejections returned by its handler. The shared output mutex covers each complete
 protocol or diagnostic line and its flush; other request lines may appear
 between a result and its diagnostic, so correlate by ID.
 
@@ -191,6 +205,108 @@ Historical observations, including the round-51 spawn failure and the earlier
 [child-retention-errors.md](../../../00-work-notes/child-retention-errors.md).
 Those board runs used the previous implementation and do not qualify the
 refactored image.
+
+## Direct PWM1 hardware evaluation
+
+`CONFIG_MODULES_PRODTEST=y` includes every implemented test, including PWM.
+The module build entry point accepts only `PX4_BOARD=ssrc_salukini` or
+`ssrc_imxrt1180-evk`; other products fail configuration with an explicit error.
+There are no per-test enable flags. Development diagnostics remain separately
+optional through `CONFIG_PRODTEST_LEAK_DIAGNOSTICS`.
+
+The Salukini and RT1180 EVK production-test variants disable `pwm_out`,
+`actuator_test`, DShot, commander and the control allocator.
+`prodtest` links the low-level timer/GPIO support directly. No PWM test runs at
+boot, and no PWM parameter reads, writes or EEPROM access are needed. The
+existing startup still imports parameters for other modules; this change does
+not remove that separate dependency.
+
+Rebuild using `px4build salukini_prodtest` from `build-functions.txt` (or
+`px4build imxrt1180-evk_prodtest`), then flash/reset the intended board. In a board
+shell or QGroundControl MAVLink Console:
+
+```sh
+prodtest pwm 1000
+prodtest pwm 1500
+prodtest pwm 2000
+prodtest pwm 0
+prodtest pwm off
+```
+
+Run each command separately and observe the output. Only PWM1 is implemented in
+this stage. On the EVK, probe J45 pin 15, with ground at pin 12 or 14. Hardware
+routing comes from `GPIO_FMU_PWM1`, `GPIO_FMU_PWM1_GPIO` and the selected board's
+`timer_io_channels`/`io_timers` tables; the application does not hardcode a pad,
+GPIO port, pin number or timer instance.
+
+| Argument | Behavior |
+| --- | --- |
+| Integer `1..2000` | Repeating high pulses of the requested width in microseconds |
+| `0` | Disconnect PWM from the pin and actively drive GPIO low |
+| `off` | Restore the saved pre-test pin and stopped timer configuration |
+
+The command returns immediately. Its setting remains across shell task exits
+and disconnects until another successful PWM command or reset. There is no
+expiry or interactive wait. Invalid arguments (including extra arguments,
+negative/fractional values and values above 2000) return nonzero without changing
+the output. Concurrent PWM commands return `BUSY` instead of queuing. Hardware
+failures return nonzero; an error after PWM programming begins attempts to leave
+the owned pin low. Success reports configuration, not an electrical pass result.
+The same PWM operation supports the tagged JSON interface through
+`production_test/uut_command.py`. Python simply appends the common request
+metadata; firmware uses one shared metadata parser and serializer. Manual
+and framed PWM commands share validation, state, ownership and the hardware
+adapter, without subprocess execution or console-output capture. The first
+capture's debug lines stay outside the result frame. Existing identity result
+fields and manual command output remain unchanged.
+
+The request timeout is not a PWM duration. If execution returns after its
+deadline, firmware reports `EXEC_TIMEOUT` but does not roll back an applied
+setting. Readback/ownership failures report `OPERATION_FAILED`/`BUSY`; invalid
+arguments report `INVALID_COMMAND`. The host never automatically resends.
+
+The repetition frequency is generated at build time from
+`src/drivers/pwm_out/module.yaml` (`pwm_timer_param.default`), currently 400 Hz.
+At 400 Hz the period is approximately 2500 microseconds, so a 2000 microsecond
+pulse leaves approximately 500 microseconds low. The underlying conversion uses
+the board's configured counter frequency, with timer-tick quantization. Saved
+`PWM_MAIN_*` parameters do not affect the test. YAML changes regenerate the
+header; absent/ambiguous PWM defaults, non-PWM modes and nonpositive or noninteger
+rates fail generation. The adapter checks counter capacity and requires low time
+at the shared `PwmMaxPulseUs` limit at compile time. No YAML file is installed or
+parsed on the board.
+
+Before the first valid PWM command (including `0` or `off`) changes the pin, the
+adapter captures its mux, pad, daisy selection, GPIO direction/output latch and
+the timer configuration it will modify. It prints the saved configuration once
+and keeps the structured data in static RAM shared by command tasks in this
+flat image. Subsequent commands never replace the original snapshot, even after
+`off`. Reboot discards it. `off` restores the configuration, including the GPIO
+input/pull state when that was the original state; it need not actively hold the
+pin at zero volts. No electrical level is inferred merely from a saved register.
+Timer event history, counter phase and status flags are not restored. The PWM
+peripheral clock remains enabled and the timer/channel stay reserved for this
+test until reboot; shared clock routing established by board startup is unchanged.
+
+The RT1189 adapter reserves PWM1's timer/channel and rejects an occupied sibling
+channel or an already running/enabled submodule. Unlike the shared initializer,
+it does not configure other submodules or enable the PWM2 output. The pin stays
+in GPIO-low mode while the period/compare registers are prepared; only then is
+PWM routed to the pin. Positive-to-positive changes use buffered compare updates
+at the next full-cycle reload; the initial values are loaded immediately before
+the counter starts. The shared `io_timer_set_enable(false, ...)` path and
+its ignored-state issue are not used or changed. PWM2's pin, compare value and
+output enable are preserved; its shared period cannot be used concurrently by
+another owner. Extending this to all supported outputs will need grouped timer
+initialization/restoration with one common width/rate, not separate per-port
+commands. This stage does not claim phase-aligned edges across future outputs.
+
+Board qualification must cover repeated `0 -> 1000 -> 1500 -> 2000 -> 0 -> off`
+sequences, first-command `0`/`off`, short pulse widths (especially 1 microsecond),
+restart transitions, no unintended long pulses, held output after shell
+disconnection, pre-test input/pull restoration, neighboring outputs and operation
+when EEPROM parameter import fails. The host fixtures validate register intent
+and command behavior, not physical pulse timing, GPIO voltage or NuttX timing.
 
 ## Optional development leak and stack monitoring
 
@@ -319,7 +435,27 @@ cmake --build /tmp/prodtest-stage1-build -j 4
 ctest --test-dir /tmp/prodtest-stage1-build --output-on-failure
 ```
 
-The suite now contains twelve checks. Three additional `protocol_diag_*`
+The suite contains 27 checks. Three PWM protocol checks cover metadata stripping,
+correlated success/failure results, invalid input without hardware access, busy
+ownership, deadlines without automatic output rollback, diagnostics gating and
+shared manual/framed state. A MAVLink HIL stream check compiles the actual
+`HIL_ACTUATOR_CONTROLS` implementation without mixer headers and verifies motor
+function-range flags and forwarded output data. The stream uses the constants
+from `actuator_motors`, so a minimal build does not require the mixer library's
+generated function enum or its flight parameter definitions. This does not
+enable any actuator-control module. Nine PWM checks cover real command dispatch,
+strict argument bounds and no hardware access on invalid input, repeated calls,
+concurrent-command rejection, backend errors, capture-once restoration (including
+first-command zero/off), GPIO-low sequencing, counter conversion and buffered compare writes,
+neighboring register preservation, injected allocation/clock/compare/mux failures,
+build-time YAML extraction, unconditional PWM source inclusion and driver-conflict
+checks. Configuration fixtures accept both supported products and reject an
+unsupported SSRC product and a different vendor with the same model name;
+negative checks verify the intended error message. The
+actual RT1189 adapter compiles against the real NuttX register/pinset headers;
+only MMIO, clock, IRQ and allocation entry points are fixtures. The board
+configuration checks also require exclusive PWM ownership. These tests are
+separate from the twelve existing identity/status/shell checks. Three additional `protocol_diag_*`
 checks verify opt-in collection, duplicate/missing-option rejection, disabled-
 build rejection without GUID access, signed heap changes, stack fields with and
 without coloration, GUID failure/timeout reporting, no sampling on busy requests,

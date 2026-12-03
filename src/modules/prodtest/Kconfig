@@ -2,10 +2,11 @@ menuconfig MODULES_PRODTEST
 	bool "prodtest"
 	default n
 	---help---
-		Enable support for prodtest. Provides the platform dependencies that
-		are normally pulled in by the full set of flight modules, so that a
-		minimal production test image (sensor drivers + listener) links, and
-		a 'prodtest' command to summarize the published sensor topics.
+		Enable the production-test application for Salukini or RT1180 EVK.
+		All implemented tests (identity, PWM and sensor summary) are included.
+		The build rejects other products and competing PWM output drivers.
+		Platform dependencies allow this minimal image to link without the
+		full set of flight modules.
 
 # MODULES_ is reserved for module discovery, not module-specific options.
 config PRODTEST_LEAK_DIAGNOSTICS

@@ -89,6 +89,14 @@ class ProtocolTests(unittest.TestCase):
                                            message="Invalid API count").strip(), "0000")
         self.assertEqual(result, uut.failure("GUID_READ_FAILED", "Invalid API count"))
 
+    def test_device_status_is_not_a_command_specific_whitelist(self):
+        result = uut.validate_result(frame(status="DEVICE_TEST_FAILED", output=None,
+                                           message="Device-defined failure").strip(), "0000")
+        self.assertEqual(result, uut.failure("DEVICE_TEST_FAILED", "Device-defined failure"))
+        for token in ("", "lowercase", "bad status", "A" * 49):
+            with self.subTest(token=token), self.assertRaises(uut.RunnerError):
+                uut.validate_result(frame(status=token, output=None, message="failure").strip(), "0000")
+
     def test_size_limits_and_incomplete_result(self):
         reader = self.reader()
         reader.feed(frame(output="\x01" * 4096) + "saluki>")
@@ -256,6 +264,115 @@ class StationTests(unittest.TestCase):
         with state.station_lock(self.directory / "uut.lock"):
             pass
 
+    def test_timeout_override_sets_wire_and_response_deadline_without_saving(self):
+        original = self.config.read_bytes()
+        base = self.fake(frame() + "saluki>")
+        deadlines = {}
+        class Transport(base):
+            def ready(self, deadline):
+                deadlines["connect"] = deadline
+                return super().ready(deadline)
+
+            def write(self, wire, deadline):
+                deadlines["write"] = deadline
+                return super().write(wire, deadline)
+
+            def read(self, deadline):
+                deadlines["read"] = deadline
+                return super().read(deadline)
+
+        with patch.object(uut.time, "monotonic", return_value=100.0):
+            result = uut.run("prodtest pwm off", self.config, self.diagnostics, Transport, timeout_ms=5000)
+        self.assertEqual(result["status"], "OK")
+        self.assertEqual(self.writes, ["prodtest pwm off --request-id 0000 --timeout-ms 5000\n"])
+        self.assertAlmostEqual(deadlines["connect"], 100.025)
+        self.assertAlmostEqual(deadlines["write"], 105.010)
+        self.assertEqual(deadlines["write"], deadlines["read"])
+        self.assertEqual(self.config.read_bytes(), original)
+        uut.run("prodtest pwm off", self.config, self.diagnostics, self.fake(frame("0001") + "saluki>"))
+        self.assertEqual(self.writes, ["prodtest pwm off --request-id 0001 --timeout-ms 25\n"])
+
+    def test_overridden_deadline_is_enforced_even_for_a_complete_late_result(self):
+        clock = [100.0]
+        base = self.fake(frame() + "saluki>")
+        class Transport(base):
+            def read(self, deadline):
+                clock[0] = 100.014  # 3 ms execution + 10 ms margin has expired.
+                return super().read(deadline)
+        with patch.object(uut.time, "monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaises(uut.RunnerError) as caught:
+                uut.run("prodtest pwm 1500", self.config, self.diagnostics, Transport, timeout_ms=3)
+        self.assertEqual(caught.exception.status, "RESULT_TIMEOUT")
+        self.assertEqual(self.writes, ["prodtest pwm 1500 --request-id 0000 --timeout-ms 3\n"])
+        self.assertTrue(self.closed)
+
+    def test_timeout_override_bounds_and_invalid_values_before_state_access(self):
+        for value in (0, -1, 0x100000000, True, 1.5, "5000"):
+            with self.subTest(value=value), self.assertRaises(uut.RunnerError) as caught:
+                uut.run("prodtest pwm off", self.config, self.diagnostics, self.fake(), timeout_ms=value)
+            self.assertEqual(caught.exception.status, "INVALID_COMMAND")
+            self.assertFalse(self.opened)
+            self.assertFalse((self.directory / "counter.txt").exists())
+        for number, value in enumerate((1, 0xffffffff)):
+            uut.run("prodtest pwm off", self.config, self.diagnostics,
+                    self.fake(frame(f"{number:04x}") + "saluki>"), timeout_ms=value)
+            self.assertEqual(self.writes, [f"prodtest pwm off --request-id {number:04x} --timeout-ms {value}\n"])
+
+    def test_cli_timeout_override_and_validation(self):
+        result = {"status": "OK", "command_exit_code": None, "output": "opaque"}
+        with patch.object(uut, "run", return_value=result) as run, patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
+            self.assertEqual(uut.main(["--command", "prodtest pwm off", "--timeout-ms", "5000"]), 0)
+        self.assertEqual(run.call_args.args[0], "prodtest pwm off")
+        self.assertEqual(run.call_args.kwargs["timeout_ms"], 5000)
+        for value in ("0", "-1", "+1", "1.5", "1e3", "4294967296", ""):
+            stdout = io.StringIO()
+            with patch.object(uut, "run") as run, patch("sys.stdout", stdout), patch("sys.stderr", io.StringIO()):
+                self.assertEqual(uut.main(["--command", "prodtest pwm off", "--timeout-ms", value]), 1)
+                run.assert_not_called()
+            self.assertEqual(json.loads(stdout.getvalue())["status"], "INVALID_COMMAND")
+
+    def test_commands_are_forwarded_generically_with_one_metadata_pair(self):
+        commands = ["prodtest pwm off", "prodtest pwm 0", "prodtest pwm 1500",
+                    "prodtest pwm 999999", "prodtest status", "ver px4guid",
+                    'future_module  inspect --label "bench one" --diag']
+        for number, command in enumerate(commands):
+            identity = f"{number:04x}"
+            with self.subTest(command=command):
+                result = uut.run(command, self.config, self.diagnostics,
+                                 self.fake(frame(identity, output="device result") + "saluki>"))
+                self.assertEqual(result["output"], "device result")
+                self.assertEqual(self.writes, [f"{command} --request-id {identity} --timeout-ms 25\n"])
+                self.assertTrue(self.closed)
+
+    def test_unsupported_operation_is_decided_by_device(self):
+        result = uut.run("prodtest future --channel 5", self.config, self.diagnostics,
+                         self.fake(frame(status="UNSUPPORTED_COMMAND", output=None,
+                                         message="Not implemented on this device") + "saluki>"))
+        self.assertEqual(result, uut.failure("UNSUPPORTED_COMMAND", "Not implemented on this device"))
+        self.assertEqual(self.writes, ["prodtest future --channel 5 --request-id 0000 --timeout-ms 25\n"])
+        self.assertTrue(self.closed)
+
+    def test_generic_command_format_and_complete_wire_limit(self):
+        wire = uut.build_command('  future\tcommand "a b"  ', "002a", 100)
+        self.assertEqual(wire, 'future\tcommand "a b" --request-id 002a --timeout-ms 100\n')
+        suffix = " --request-id 002a --timeout-ms 100"
+        command = "x" * (uut.MAX_WIRE_COMMAND_BYTES - len(suffix))
+        self.assertEqual(len(uut.build_command(command, "002a", 100).rstrip("\n")), uut.MAX_WIRE_COMMAND_BYTES)
+        with self.assertRaises(uut.RunnerError):
+            uut.build_command(command + "x", "002a", 100)
+
+    def test_wire_limit_uses_configured_timeout_before_allocating(self):
+        suffix = " --request-id 0000 --timeout-ms 25"
+        command = "x" * (uut.MAX_WIRE_COMMAND_BYTES - len(suffix))
+        result = uut.run(command, self.config, self.diagnostics, self.fake(frame() + "saluki>"))
+        self.assertEqual(result["status"], "OK")
+        self.assertEqual(len(self.writes[0].rstrip("\n")), uut.MAX_WIRE_COMMAND_BYTES)
+        with self.assertRaises(uut.RunnerError) as caught:
+            uut.run(command + "x", self.config, self.diagnostics, self.fake())
+        self.assertEqual(caught.exception.status, "INVALID_COMMAND")
+        self.assertFalse(self.opened)
+        self.assertEqual((self.directory / "counter.txt").read_bytes(), b"0001\n")
+
     def test_state_recovery_and_wrap_through_actual_exchange(self):
         path = self.directory / "counter.txt"
         for saved, identity, next_id in ((None, "0000", b"0001\n"),
@@ -322,8 +439,10 @@ class StationTests(unittest.TestCase):
         self.assertEqual(len(self.writes), 1)
 
     def test_invalid_commands_never_open_or_allocate(self):
-        for command in ("", "prodtest ver\n", "prodtest ver\0", "prodtest status", "ver px4guid",
-                        "prodtest ver --request-id 0000", "prodtest ver; reboot", "é" * 300):
+        for command in ("", " \t ", "prodtest ver\n", "prodtest ver\0", "prodtest pwm 0\r",
+                        "prodtest ver --request-id 0000", "prodtest pwm 0 --timeout-ms=10",
+                        "prodtest pwm off --request-id=0000", 'future "unterminated',
+                        "prodtest ver; reboot", "é" * 300, '""', None):
             with self.subTest(command=command), self.assertRaises(uut.RunnerError) as caught:
                 uut.run(command, self.config, self.diagnostics, self.fake())
             self.assertEqual(caught.exception.status, "INVALID_COMMAND")

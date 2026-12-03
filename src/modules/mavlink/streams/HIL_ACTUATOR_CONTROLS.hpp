@@ -34,8 +34,8 @@
 #ifndef HIL_ACTUATOR_CONTROLS_HPP
 #define HIL_ACTUATOR_CONTROLS_HPP
 
-#include <lib/mixer_module/mixer_module.hpp>
 #include <px4_platform_common/module_params.h>
+#include <uORB/topics/actuator_motors.h>
 #include <uORB/topics/actuator_outputs.h>
 #include <uORB/topics/actuator_test.h>
 #include <uORB/topics/vehicle_control_mode.h>
@@ -85,7 +85,8 @@ private:
 				int32_t param_value = 0;
 				param_get(param_handle, &param_value);
 
-				const bool is_motor = param_value >= (int)OutputFunction::Motor1 && param_value <= (int)OutputFunction::MotorMax;
+				const int first_motor = actuator_motors_s::ACTUATOR_FUNCTION_MOTOR1;
+				const bool is_motor = param_value >= first_motor && param_value < first_motor + actuator_motors_s::NUM_CONTROLS;
 
 				if (is_motor) {
 					_hil_act_flags |= (1ULL << i);

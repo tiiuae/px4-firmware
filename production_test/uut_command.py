@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path, PureWindowsPath
 import re
+import shlex
 import sys
 import time
 
@@ -26,8 +27,6 @@ MAX_WIRE_COMMAND_BYTES = 254
 TAG = "@PT_RESULT "
 PREFIX = re.compile(r"^(?:[ \t]*saluki>[ \t]*)+")
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-FIRMWARE_STATUSES = {"OK", "BUSY", "INVALID_COMMAND", "UNSUPPORTED_COMMAND",
-                     "GUID_READ_FAILED", "EXEC_TIMEOUT", "OUTPUT_LIMIT"}
 
 
 class RunnerError(Exception):
@@ -145,9 +144,22 @@ def load_config(path):
 
 
 def build_command(command, request_id, timeout_ms):
-    if not isinstance(command, str) or not re.fullmatch(r"prodtest[ \t]+ver", command):
-        raise RunnerError("INVALID_COMMAND", "Only prodtest ver is accepted; caller metadata is forbidden.")
-    wire = f"prodtest ver --request-id {request_id} --timeout-ms {timeout_ms}"
+    # Validate framing, not operation names or their arguments. The device owns
+    # command support; this runner owns the correlation/deadline metadata.
+    if (not isinstance(command, str) or not command.strip(" \t") or not command.isascii()
+            or any((ord(char) < 32 and char != "\t") or ord(char) == 127 for char in command)
+            or any(char in command for char in ";&|<>`$")):
+        raise RunnerError("INVALID_COMMAND", "Expected one nonempty ASCII command without shell operators or control characters.")
+    command = command.strip(" \t")
+    try:
+        tokens = shlex.split(command)
+    except ValueError as exc:
+        raise RunnerError("INVALID_COMMAND", f"Invalid command quoting: {exc}") from exc
+    if not tokens or not tokens[0]:
+        raise RunnerError("INVALID_COMMAND", "Expected a command name.")
+    if any(token.split("=", 1)[0] in {"--request-id", "--timeout-ms"} for token in tokens):
+        raise RunnerError("INVALID_COMMAND", "Request ID and timeout metadata are supplied by the runner.")
+    wire = f"{command} --request-id {request_id} --timeout-ms {timeout_ms}"
     if len(wire.encode("ascii")) > MAX_WIRE_COMMAND_BYTES:
         raise RunnerError("INVALID_COMMAND", "Complete wire command exceeds the shell limit.")
     return wire + "\n"
@@ -170,10 +182,10 @@ def validate_result(line, request_id):
             raise ValueError("Protocol version must be an integer")
         if result["v"] != 1:
             raise RunnerError("UNSUPPORTED_VERSION", "Unsupported firmware protocol version")
-        if not isinstance(result["status"], str) or result["status"] not in FIRMWARE_STATUSES:
-            raise ValueError("Unknown firmware status")
+        if not isinstance(result["status"], str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,47}", result["status"]):
+            raise ValueError("Invalid firmware status token")
         if result["command_exit_code"] is not None:
-            raise ValueError("Direct identity operation must have null child exit status")
+            raise ValueError("Direct operation must have null child exit status")
         if result["status"] == "OK":
             if not isinstance(result["output"], str) or "message" in result:
                 raise ValueError("Invalid success payload")
@@ -219,7 +231,7 @@ class ResultReader:
             self.complete = True
 
 
-def exchange(config, request_id, diagnostics, transport_factory=None):
+def exchange(command, config, request_id, diagnostics, transport_factory=None):
     if transport_factory is None:
         if config.get("transport", "usb") == "udp":
             if __package__:
@@ -233,7 +245,7 @@ def exchange(config, request_id, diagnostics, transport_factory=None):
             else:
                 from usb_shell import UsbShell
             transport_factory = UsbShell
-    wire = build_command("prodtest ver", request_id, config["exec_timeout_ms"])
+    wire = build_command(command, request_id, config["exec_timeout_ms"])
     phase = "connect"
     connection = None
     try:
@@ -279,16 +291,21 @@ def exchange(config, request_id, diagnostics, transport_factory=None):
                 raise RunnerError("LINK_LOST", f"Could not release MAVLink connection: {exc}") from exc
 
 
-def run(command, config_path, diagnostics, transport_factory=None):
-    build_command(command, "0000", 10000)  # Validate before touching state/transport.
+def run(command, config_path, diagnostics, transport_factory=None, *, timeout_ms=None):
+    if timeout_ms is not None and (type(timeout_ms) is not int or not 1 <= timeout_ms <= 0xffffffff):
+        raise RunnerError("INVALID_COMMAND", "--timeout-ms must be an integer from 1 to 4294967295.")
+    build_command(command, "0000", 1)  # Validate syntax before reading configuration.
     config = load_config(config_path)
+    if timeout_ms is not None:
+        config["exec_timeout_ms"] = timeout_ms
+    build_command(command, "0000", config["exec_timeout_ms"])  # Actual wire size before state/transport access.
     directory = Path(config["state_dir"])
     try:
         directory.mkdir(parents=True, exist_ok=True)
         with station_lock(directory / "uut.lock"):
             request_id = allocate_id(directory, diagnostics.add)
             diagnostics.add(f"allocated id={request_id}")
-            return exchange(config, request_id, diagnostics, transport_factory)
+            return exchange(command, config, request_id, diagnostics, transport_factory)
     except BusyError as exc:
         raise RunnerError("BUSY", str(exc)) from exc
     except OSError as exc:
@@ -300,16 +317,25 @@ class JsonArgumentParser(argparse.ArgumentParser):
         raise RunnerError("INVALID_COMMAND", message)
 
 
+def parse_timeout_ms(text):
+    if not re.fullmatch(r"[0-9]+", text) or not 1 <= int(text) <= 0xffffffff:
+        raise argparse.ArgumentTypeError("must be a decimal integer from 1 to 4294967295")
+    return int(text)
+
+
 def main(argv=None):
     diagnostics = Diagnostics()
     started = time.monotonic()
     try:
         parser = JsonArgumentParser(description=__doc__, allow_abbrev=False, add_help=False)
         parser.add_argument("--command", required=True)
+        parser.add_argument("--timeout-ms", type=parse_timeout_ms,
+                            help="Override the station execution timeout for this call (milliseconds).")
         args = parser.parse_args(argv)
         # Imports/progress from dependencies must never contaminate API A.
         with redirect_stdout(sys.stderr):
-            result = run(args.command, Path(__file__).resolve().with_name("station.json"), diagnostics)
+            result = run(args.command, Path(__file__).resolve().with_name("station.json"), diagnostics,
+                         timeout_ms=args.timeout_ms)
     except RunnerError as exc:
         result = failure(exc.status, exc.message)
     except ImportError as exc:

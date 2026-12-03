@@ -4,6 +4,15 @@ set(CMAKE_CXX_STANDARD 14)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 enable_testing()
 find_package(Threads REQUIRED)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+set(pwm_default_header "${CMAKE_CURRENT_BINARY_DIR}/pwm_defaults.hpp")
+add_custom_command(OUTPUT "${pwm_default_header}"
+	COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/../generate_pwm_defaults.py"
+		"${CMAKE_CURRENT_SOURCE_DIR}/../../../drivers/pwm_out/module.yaml" "${pwm_default_header}"
+	DEPENDS ../generate_pwm_defaults.py ../../../drivers/pwm_out/module.yaml
+	VERBATIM)
+add_custom_target(prodtest_pwm_defaults DEPENDS "${pwm_default_header}")
 
 # Each production board config is the source of its shell inheritance policy.
 get_filename_component(PX4_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
@@ -19,6 +28,14 @@ foreach(board salukini imxrt1180-evk)
 	if(NOT custom_board STREQUAL "CONFIG_ARCH_BOARD_CUSTOM_DIR=\"../../../../boards/ssrc/${board}/nuttx-config\"")
 		message(FATAL_ERROR "${board} prodtest must use its own NuttX board directory")
 	endif()
+	file(READ "${PX4_SOURCE_DIR}/boards/ssrc/${board}/prodtest.px4board" production_board)
+	foreach(required CONFIG_MODULES_PRODTEST=y CONFIG_DRIVERS_PWM_OUT=n CONFIG_DRIVERS_DSHOT=n
+		CONFIG_SYSTEMCMDS_ACTUATOR_TEST=n CONFIG_MODULES_COMMANDER=n)
+		string(FIND "${production_board}" "${required}\n" setting)
+		if(setting LESS 0)
+			message(FATAL_ERROR "${board} prodtest requires ${required}")
+		endif()
+	endforeach()
 endforeach()
 
 add_executable(status_test status_test.cpp)
@@ -74,8 +91,75 @@ foreach(cli_target status_test status_diagnostics_test status_diagnostics_no_col
 	# Use PX4's real atomic API, not the host's richer C++ <atomic> library.
 	target_include_directories(${cli_target} PRIVATE "${PX4_SOURCE_DIR}/platforms/common/include")
 	target_link_libraries(${cli_target} PRIVATE Threads::Threads)
+	target_sources(${cli_target} PRIVATE ../pwm.cpp)
+	add_dependencies(${cli_target} prodtest_pwm_defaults)
+	target_include_directories(${cli_target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 endforeach()
 
 add_test(NAME protocol_diag_disabled COMMAND status_test diag)
 add_test(NAME protocol_diag_enabled COMMAND status_diagnostics_test diag)
 add_test(NAME protocol_diag_no_coloration COMMAND status_diagnostics_no_coloration_test diag)
+
+add_test(NAME pwm_cli COMMAND status_test pwm)
+add_test(NAME pwm_cli_diagnostics COMMAND status_diagnostics_test pwm)
+add_test(NAME pwm_protocol COMMAND status_test pwm-protocol)
+add_test(NAME pwm_protocol_diagnostics COMMAND status_diagnostics_test pwm-protocol)
+add_test(NAME pwm_protocol_no_coloration COMMAND status_diagnostics_no_coloration_test pwm-protocol)
+
+# Compile the actual adapter with the real RT1180 register/pinset headers.
+# Only MMIO, clock, IRQ and low-level allocation/compare calls are fixtures.
+configure_file("${PX4_SOURCE_DIR}/platforms/nuttx/NuttX/nuttx/arch/arm/include/imxrt/chip.h"
+	"${CMAKE_CURRENT_BINARY_DIR}/pwm_arch/arch/imxrt/chip.h" COPYONLY)
+add_executable(pwm_hardware_test pwm_hardware_test.cpp ../pwm_imxrt.cpp)
+add_dependencies(pwm_hardware_test prodtest_pwm_defaults)
+target_include_directories(pwm_hardware_test PRIVATE pwm_stubs stubs
+	"${CMAKE_CURRENT_BINARY_DIR}"
+	"${CMAKE_CURRENT_BINARY_DIR}/pwm_arch"
+	"${PX4_SOURCE_DIR}/platforms/nuttx/NuttX/nuttx/arch/arm/src/imxrt"
+)
+target_compile_options(pwm_hardware_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+foreach(first pulse zero off)
+	add_test(NAME pwm_hardware_first_${first} COMMAND pwm_hardware_test ${first})
+endforeach()
+add_test(NAME pwm_defaults COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/pwm_defaults_test.py")
+
+foreach(board salukini imxrt1180-evk)
+	add_test(NAME configuration_board_${board}
+		COMMAND ${CMAKE_COMMAND} -S ${CMAKE_CURRENT_SOURCE_DIR}/configuration
+		-B ${CMAKE_CURRENT_BINARY_DIR}/configuration_board_${board}
+		-DDIAGNOSTICS=OFF -DPX4_BOARD=ssrc_${board})
+endforeach()
+
+foreach(board ssrc_saluki-v3 other_salukini)
+	add_test(NAME configuration_reject_${board}
+		COMMAND ${CMAKE_COMMAND}
+		-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/configuration
+		-DBINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}/configuration_reject_${board}
+		-DBOARD=${board} "-DEXPECTED=prodtest supports only"
+		-P ${CMAKE_CURRENT_SOURCE_DIR}/configuration/expect_failure.cmake)
+endforeach()
+add_test(NAME configuration_pwm_conflict
+	COMMAND ${CMAKE_COMMAND}
+	-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/configuration
+	-DBINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}/configuration_pwm_conflict
+	-DBOARD=ssrc_salukini -DPWM_OUT=ON "-DEXPECTED=prodtest PWM requires"
+	-P ${CMAKE_CURRENT_SOURCE_DIR}/configuration/expect_failure.cmake)
+
+# The minimal image has no mixer. Compile the actual HIL telemetry stream with
+# its motor constants sourced from the real uORB message, not generated mixer enums.
+file(READ "${PX4_SOURCE_DIR}/msg/versioned/ActuatorMotors.msg" motor_message)
+set(motor_constants "#pragma once\n#include <stdint.h>\nstruct actuator_motors_s {\n")
+foreach(constant ACTUATOR_FUNCTION_MOTOR1 NUM_CONTROLS)
+	string(REGEX MATCH "uint8[ \t]+${constant}[ \t]*=[ \t]*([0-9]+)" definition "${motor_message}")
+	if(NOT definition)
+		message(FATAL_ERROR "Missing ${constant} in ActuatorMotors.msg")
+	endif()
+	string(APPEND motor_constants "static constexpr uint8_t ${constant} = ${CMAKE_MATCH_1};\n")
+endforeach()
+string(APPEND motor_constants "};\n")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/hil_motor_constants.hpp" "${motor_constants}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PX4_SOURCE_DIR}/msg/versioned/ActuatorMotors.msg")
+add_executable(mavlink_hil_test mavlink_hil_test.cpp)
+target_include_directories(mavlink_hil_test PRIVATE mavlink_hil_stubs "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_options(mavlink_hil_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME mavlink_hil_without_mixer COMMAND mavlink_hil_test)

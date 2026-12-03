@@ -4,6 +4,11 @@
 #
 ############################################################################
 
+# One product boundary for the whole application; supported tests are always included.
+if(NOT "${PX4_BOARD}" STREQUAL "ssrc_salukini" AND NOT "${PX4_BOARD}" STREQUAL "ssrc_imxrt1180-evk")
+	message(FATAL_ERROR "prodtest supports only ssrc_salukini and ssrc_imxrt1180-evk (got '${PX4_BOARD}')")
+endif()
+
 px4_add_module(
 	MODULE modules__prodtest
 	MAIN prodtest
@@ -23,6 +28,18 @@ px4_add_module(
 # px4_platform and px4_work_queue appear after the last px4_layer occurrence on
 # the link line and stay unresolved, so force the symbol in.
 target_link_options(modules__prodtest INTERFACE -Wl,--undefined=px4_task_spawn_cmd)
+
+if(CONFIG_DRIVERS_PWM_OUT OR CONFIG_SYSTEMCMDS_ACTUATOR_TEST OR CONFIG_DRIVERS_DSHOT)
+	message(FATAL_ERROR "prodtest PWM requires pwm_out, actuator_test and DShot disabled")
+endif()
+set(pwm_default_header "${CMAKE_CURRENT_BINARY_DIR}/pwm_defaults.hpp")
+add_custom_command(OUTPUT "${pwm_default_header}"
+	COMMAND ${PYTHON_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/generate_pwm_defaults.py"
+		"${PX4_SOURCE_DIR}/src/drivers/pwm_out/module.yaml" "${pwm_default_header}"
+	DEPENDS generate_pwm_defaults.py "${PX4_SOURCE_DIR}/src/drivers/pwm_out/module.yaml"
+	VERBATIM)
+target_sources(modules__prodtest PRIVATE pwm.cpp pwm_imxrt.cpp "${pwm_default_header}")
+target_include_directories(modules__prodtest PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
 # Keep development monitoring separate from GUID retrieval and compile it out
 # entirely when disabled in the board configuration.

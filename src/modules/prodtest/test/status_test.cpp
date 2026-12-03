@@ -155,6 +155,24 @@ uint64_t hrt_absolute_time()
 	return now;
 }
 #include "../prodtest_main.cpp"
+static unsigned pwm_calls, pwm_width;
+static bool pwm_restore, pwm_overlap;
+static int pwm_result;
+static uint64_t fixture_pwm_duration;
+int prodtest::pwm_apply(unsigned pulse_us, bool restore)
+{
+	++pwm_calls;
+	fixture_now += fixture_pwm_duration;
+	pwm_width = pulse_us;
+	pwm_restore = restore;
+	if (pwm_overlap) {
+		pwm_overlap = false;
+		char app[] = "prodtest", command[] = "pwm", value[] = "1000";
+		char *args[] = {app, command, value, nullptr};
+		assert(prodtest_main(3, args) == 1);
+	}
+	return pwm_result;
+}
 // Capture actual stdio protocol output, independently of the PX4 raw-log stub.
 static std::string invoke(std::vector<std::string> words, int expected)
 {
@@ -177,6 +195,105 @@ static std::string invoke(std::vector<std::string> words, int expected)
 	while ((count = fread(buffer, 1, sizeof(buffer), capture))) { wire.append(buffer, count); }
 	fclose(capture);
 	return wire;
+}
+
+static int pwm_tests()
+{
+	for (const std::string value : {"-1", "+1", "1.5", "nan", "", "2001", "999999999999999999999999", "1000x", " 1"}) {
+		invoke({"prodtest", "pwm", value}, 1);
+	}
+	invoke({"prodtest", "pwm"}, 1);
+	invoke({"prodtest", "pwm", "1500", "extra"}, 1);
+	invoke({"prodtest", "pwm", "1500", "extra", "--request-id", "002a", "--timeout-ms", "10"}, 1);
+	assert(pwm_calls == 0 && guid_calls == 0);
+	for (unsigned width : {0u, 1u, 1000u, 1500u, 2000u}) {
+		invoke({"prodtest", "pwm", std::to_string(width)}, 0);
+		assert(pwm_width == width && !pwm_restore);
+	}
+	invoke({"prodtest", "pwm", "off"}, 0);
+	assert(pwm_restore);
+	pwm_overlap = true;
+	const unsigned before = pwm_calls;
+	invoke({"prodtest", "pwm", "1000"}, 0);
+	assert(pwm_calls == before + 1 && output.find("prodtest pwm: BUSY") != std::string::npos);
+	pwm_result = -5;
+	invoke({"prodtest", "pwm", "1500"}, 1);
+	assert(output.find("FAILED (-5)") != std::string::npos);
+	pwm_result = 0;
+	invoke({"prodtest", "pwm", "0"}, 0);
+	assert(output.find("PWM1=0 us, frequency=400 Hz (GPIO low)") != std::string::npos);
+	assert(guid_calls == 0);
+	puts("PWM CLI: dispatch, validation, repeated commands, BUSY and errors passed");
+	return 0;
+}
+
+static int pwm_protocol_tests()
+{
+	protocol_fixture = true;
+	const std::string prefix = "@PT_RESULT {\"v\":1,\"id\":\"002a\",\"status\":\"";
+	const std::vector<std::string> request = {"prodtest", "pwm", "1500", "--request-id", "002a", "--timeout-ms", "10"};
+	for (unsigned width : {0u, 1u, 1000u, 1500u, 2000u}) {
+		auto words = request;
+		words[2] = std::to_string(width);
+		const auto wire = invoke(words, 0);
+		assert(wire.find(prefix + "OK\",\"command_exit_code\":null,\"output\":\"PWM1=" + std::to_string(width)) == 0);
+		assert(pwm_width == width && !pwm_restore);
+		assert(wire.find('\n') == wire.size() - 1);
+	}
+	const auto off = invoke({"prodtest", "pwm", "off", "--request-id", "002a", "--timeout-ms", "10"}, 0);
+	assert(pwm_restore && off.find("PWM1 restored to pre-test configuration") != std::string::npos);
+	assert(invoke({"prodtest", "pwm", "--timeout-ms", "10", "1500", "--request-id", "002a"}, 0).find(prefix + "OK") == 0);
+	const unsigned before = pwm_calls;
+	for (const std::string value : {"-1", "+1", "1.5", "", "2001", "99999999999999999999"}) {
+		auto words = request;
+		words[2] = value;
+		assert(invoke(words, 1).find(prefix + "INVALID_COMMAND") == 0);
+	}
+	for (const auto &words : std::vector<std::vector<std::string>> {
+		{"prodtest", "pwm", "off", "--request-id", "002a"},
+		{"prodtest", "pwm", "off", "--timeout-ms", "10"},
+		{"prodtest", "pwm", "off", "--request-id", "002a", "--timeout-ms", "0"},
+		{"prodtest", "pwm", "off", "--request-id", "002a", "--timeout-ms", "10", "--timeout-ms", "10"},
+		{"prodtest", "pwm", "off", "--request-id", "002a", "--timeout-ms", "10", "--request-id", "beef"},
+		{"prodtest", "pwm", "off", "--request-id", "002a", "--timeout-ms", "10", "--unknown"},
+		{"prodtest", "pwm", "--request-id", "002a", "--timeout-ms", "10"}}) {
+		assert(invoke(words, 1).find("INVALID_COMMAND") != std::string::npos);
+	}
+	assert(pwm_calls == before && guid_calls == 0);
+	pwm_result = -5;
+	assert(invoke(request, 1).find(prefix + "OPERATION_FAILED\",\"command_exit_code\":null,\"output\":null,\"message\":\"FAILED (-5)\"") == 0);
+	pwm_result = -16; // EBUSY: hardware resources claimed by another owner.
+	assert(invoke(request, 1).find(prefix + "BUSY") == 0);
+	pwm_result = 0;
+	fixture_clock_step = 10000;
+	const unsigned calls = pwm_calls;
+	assert(invoke(request, 1).find(prefix + "EXEC_TIMEOUT") == 0);
+	assert(pwm_calls == calls);
+	fixture_clock_step = 0;
+	fixture_pwm_duration = 10000;
+	assert(invoke(request, 1).find("output may have changed and is not rolled back") != std::string::npos);
+	assert(pwm_calls == calls + 1 && pwm_width == 1500); // No automatic zero/off on expiry.
+	fixture_pwm_duration = 0;
+	pwm_overlap = true;
+	assert(invoke(request, 0).find(prefix + "OK") == 0);
+	assert(output == "prodtest pwm: BUSY\n");
+	output.clear();
+	auto diag = request;
+	diag.push_back("--diag");
+#if defined(PRODTEST_LEAK_DIAGNOSTICS)
+	const unsigned samples = heap_samples;
+	assert(invoke(diag, 0).find(prefix + "OK") == 0);
+	assert(heap_samples == samples + 2 && output.find("@PT_DIAG id=002a,") == 0);
+	output.clear();
+#else
+	const unsigned last_calls = pwm_calls;
+	assert(invoke(diag, 1).find("Diagnostics are disabled") != std::string::npos);
+	assert(pwm_calls == last_calls);
+#endif
+	assert(invoke(request, 0).find(prefix + "OK") == 0);
+	assert(output.empty() && guid_calls == 0);
+	puts("PWM protocol: shared framing, metadata, dispatch, failures, deadlines and held output passed");
+	return 0;
 }
 
 static int protocol_tests()
@@ -349,6 +466,8 @@ static int protocol_diagnostic_tests()
 
 int main(int argc, char *argv[])
 {
+	if (argc > 1 && strcmp(argv[1], "pwm-protocol") == 0) { return pwm_protocol_tests(); }
+	if (argc > 1 && strcmp(argv[1], "pwm") == 0) { return pwm_tests(); }
 	if (argc > 1) { return strcmp(argv[1], "diag") == 0 ? protocol_diagnostic_tests() : protocol_tests(); }
 	char app[] = "prodtest", status[] = "status", extra[] = "extra", ver[] = "ver", exec[] = "exec";
 	char *args[] = {app, status, extra, nullptr};

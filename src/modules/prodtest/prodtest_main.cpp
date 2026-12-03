@@ -31,6 +31,8 @@
 #include <uORB/topics/sensor_gyro.h>
 #include <uORB/topics/sensor_mag.h>
 
+#include "pwm.hpp"
+
 extern "C" __EXPORT int prodtest_main(int argc, char *argv[]);
 
 template<typename T>
@@ -68,22 +70,26 @@ sensor topic instances (device id and age of the latest sample).
 	PRINT_MODULE_USAGE_NAME("prodtest", "system");
 	PRINT_MODULE_USAGE_COMMAND_DESCR("status", "Print sensor topic summary");
 	PRINT_MODULE_USAGE_COMMAND_DESCR("ver", "Read the PX4 GUID directly from the board API");
+	char pwm_description[112];
+	snprintf(pwm_description, sizeof(pwm_description),
+		 "PWM1: <0..%u> microseconds, or off to restore pre-test state", prodtest::PwmMaxPulseUs);
+	PRINT_MODULE_USAGE_COMMAND_DESCR("pwm", pwm_description);
 	PX4_INFO_RAW("  ver --request-id <hhhh> --timeout-ms <1..4294967295> [--diag]: tagged JSON result\n");
 }
 
 namespace
 {
 // Shared by all command tasks in the flat production image. Never queue work.
-px4::atomic<unsigned> identity_active {0};
+px4::atomic<unsigned> operation_active {0};
 // NuttX tasks can have distinct FILE objects for the same inherited descriptor.
 // Serialize protocol frames across tasks as well as within a stdio stream.
 pthread_mutex_t result_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-class IdentityGuard
+class OperationGuard
 {
 public:
-	IdentityGuard() : acquired(identity_active.fetch_or(1) == 0) {}
-	~IdentityGuard() { if (acquired) { identity_active.store(0); } }
+	OperationGuard() : acquired(operation_active.fetch_or(1) == 0) {}
+	~OperationGuard() { if (acquired) { operation_active.store(0); } }
 	const bool acquired;
 };
 
@@ -230,7 +236,7 @@ bool read_guid(char (&guid)[PX4_GUID_FORMAT_SIZE])
 	       && strnlen(guid, sizeof(guid)) == PX4_GUID_FORMAT_SIZE - 1;
 }
 
-int protocol_identity(int argc, char *argv[])
+int protocol_command(int argc, char *argv[])
 {
 	const char *id = nullptr;
 	uint32_t timeout_ms = 0;
@@ -238,6 +244,7 @@ int protocol_identity(int argc, char *argv[])
 	bool seen_timeout = false;
 	bool diag = false;
 	bool malformed = false;
+	int command_argc = 2;
 
 	// Scan all tokens so an otherwise valid, unique ID can correlate an error.
 	for (int i = 2; i < argc; ++i) {
@@ -270,15 +277,29 @@ int protocol_identity(int argc, char *argv[])
 
 			diag = true;
 
-		} else { malformed = true; }
+		} else {
+			// Compact application arguments in place; metadata belongs to the
+			// shared framing layer, not individual command implementations.
+			argv[command_argc++] = argv[i];
+		}
 	}
+
+	argv[command_argc] = nullptr;
 
 	if (malformed || !id || !seen_timeout) {
 		return result(id, "INVALID_COMMAND", nullptr, "Expected one lowercase hex ID and one positive uint32 timeout in ms.");
 	}
 
-	if (strcmp(argv[1], "ver") != 0) {
-		return result(id, "UNSUPPORTED_COMMAND", nullptr, "Only prodtest ver supports the result protocol.");
+	const bool identity = strcmp(argv[1], "ver") == 0;
+	const bool pwm = strcmp(argv[1], "pwm") == 0;
+	const bool supported = identity || pwm;
+
+	if (!supported) {
+		return result(id, "UNSUPPORTED_COMMAND", nullptr, "This operation does not support the result protocol.");
+	}
+
+	if (identity && command_argc != 2) {
+		return result(id, "INVALID_COMMAND", nullptr, "prodtest ver does not accept operation arguments.");
 	}
 
 #if !defined(PRODTEST_LEAK_DIAGNOSTICS)
@@ -289,16 +310,30 @@ int protocol_identity(int argc, char *argv[])
 
 	// The operation budget begins after validation, before ownership acquisition.
 	const uint64_t deadline = hrt_absolute_time() + static_cast<uint64_t>(timeout_ms) * 1000;
-	IdentityGuard guard;
+	OperationGuard guard;
 
-	if (!guard.acquired) { return result(id, "BUSY", nullptr, "Another identity operation is active; request was not queued."); }
+	if (!guard.acquired) { return result(id, "BUSY", nullptr, "Another production operation is active; request was not queued."); }
 
 #if defined(PRODTEST_LEAK_DIAGNOSTICS)
 	ProtocolDiagnostics diagnostics(id, diag);
 #endif
 
 	if (hrt_absolute_time() >= deadline) {
-		return result(id, "EXEC_TIMEOUT", nullptr, "Deadline expired before GUID read; no operation started.");
+		return result(id, "EXEC_TIMEOUT", nullptr, identity ?
+			      "Deadline expired before GUID read; no operation started." :
+			      "Deadline expired before dispatch; no operation started.");
+	}
+
+	if (pwm) {
+		const auto reply = prodtest::pwm_request(command_argc, argv);
+
+		if (hrt_absolute_time() >= deadline) {
+			return result(id, "EXEC_TIMEOUT", nullptr,
+				      "PWM operation returned after deadline; output may have changed and is not rolled back.");
+		}
+
+		return strcmp(reply.status, "OK") == 0 ? result(id, reply.status, reply.text) :
+		       result(id, reply.status, nullptr, reply.text);
 	}
 
 	char guid[PX4_GUID_FORMAT_SIZE] {};
@@ -323,12 +358,27 @@ int protocol_identity(int argc, char *argv[])
 
 int prodtest_main(int argc, char *argv[])
 {
+	// Detect framing before manual dispatch. Status retains its legacy handling
+	// of trailing arguments; it is not a framed operation in this version.
+	if (argc > 1 && strcmp(argv[1], "status") != 0) {
+		for (int i = 2; i < argc; ++i) {
+			if (strcmp(argv[i], "--request-id") == 0 || strcmp(argv[i], "--timeout-ms") == 0 ||
+			    strcmp(argv[i], "--diag") == 0) {
+				return protocol_command(argc, argv);
+			}
+		}
+	}
+
+	if (argc > 1 && strcmp(argv[1], "pwm") == 0) {
+		return prodtest::pwm_command(argc, argv);
+	}
+
 	if (argc > 2 && strcmp(argv[1], "status") != 0) {
-		return protocol_identity(argc, argv);
+		return protocol_command(argc, argv);
 	}
 
 	if (argc == 2 && strcmp(argv[1], "ver") == 0) {
-		IdentityGuard guard;
+		OperationGuard guard;
 
 		if (!guard.acquired) { PX4_INFO_RAW("prodtest ver: BUSY\n"); return 1; }
 

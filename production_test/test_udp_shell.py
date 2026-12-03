@@ -76,12 +76,14 @@ class UdpTests(unittest.TestCase):
 
     def test_real_udp_exchange_filters_peers_targets_devices_and_releases(self):
         config, wire = self.fixture()
-        result = exchange(config, "002a", Diagnostics())
+        result = exchange("prodtest ver", config, "002a", Diagnostics())
         self.assertEqual(result["output"], "opaque fixture output\n")
         self.assertEqual(wire.commands, ["", "prodtest ver --request-id 002a --timeout-ms 100"])
         # A new call rebinds the same port and executes exactly one more action.
-        self.assertEqual(exchange(config, "002b", Diagnostics())["status"], "OK")
+        self.assertEqual(exchange("prodtest ver", config, "002b", Diagnostics())["status"], "OK")
         self.assertEqual(sum(bool(command) for command in wire.commands), 2)
+        self.assertEqual(exchange("prodtest pwm off", config, "002c", Diagnostics())["status"], "OK")
+        self.assertEqual(wire.commands[-1], "prodtest pwm off --request-id 002c --timeout-ms 100")
         deadline = time.monotonic() + 0.2
         while time.monotonic() < deadline and wire.messages[-1].get_type() != "SERIAL_CONTROL":
             time.sleep(0.001)
@@ -96,7 +98,7 @@ class UdpTests(unittest.TestCase):
                 config, wire = self.fixture(mode)
                 started = time.monotonic()
                 with self.assertRaises(RunnerError) as caught:
-                    exchange(config, "002a", Diagnostics())
+                    exchange("prodtest ver", config, "002a", Diagnostics())
                 self.assertEqual(caught.exception.status, status)
                 self.assertLess(time.monotonic() - started, 1)
                 self.assertEqual(sum(bool(command) for command in wire.commands), count)
