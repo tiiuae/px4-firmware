@@ -1,0 +1,6 @@
+menuconfig SYSTEMCMDS_IOEXP
+	bool "ioexp"
+	default n
+	---help---
+		Enable the ioexp bench diagnostic on boards that provide
+		managed IO-expander access (Saluki Pro).
