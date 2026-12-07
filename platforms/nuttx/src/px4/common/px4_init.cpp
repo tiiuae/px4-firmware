@@ -68,6 +68,10 @@
 #define I2C_RESET_SPEED I2C_SPEED_STANDARD
 #endif
 
+#ifndef BOARD_I2C_SKIP_GENERAL_CALL_RESET
+#define BOARD_I2C_SKIP_GENERAL_CALL_RESET(bus) false
+#endif
+
 #if !defined(CONFIG_BUILD_FLAT)
 typedef CODE void (*initializer_t)(void);
 extern initializer_t _sinit[];
@@ -113,23 +117,26 @@ void px4_platform_i2c_init()
 	I2CBusIterator i2c_bus_iterator {I2CBusIterator::FilterType::All};
 
 	while (i2c_bus_iterator.next()) {
-		i2c_master_s *i2c_dev = px4_i2cbus_initialize(i2c_bus_iterator.bus().bus);
+		const int bus = i2c_bus_iterator.bus().bus;
+		i2c_master_s *i2c_dev = px4_i2cbus_initialize(bus);
 
 #if defined(CONFIG_I2C_RESET)
 		I2C_RESET(i2c_dev);
 #endif // CONFIG_I2C_RESET
 
-		// send software reset to all
-		uint8_t buf[1] {};
-		buf[0] = 0x06; // software reset
+		if (!BOARD_I2C_SKIP_GENERAL_CALL_RESET(bus)) {
+			// send software reset to all
+			uint8_t buf[1] {};
+			buf[0] = 0x06; // software reset
 
-		i2c_msg_s msg{};
-		msg.frequency = I2C_RESET_SPEED;
-		msg.addr = 0x00; // general call address
-		msg.buffer = &buf[0];
-		msg.length = 1;
+			i2c_msg_s msg{};
+			msg.frequency = I2C_RESET_SPEED;
+			msg.addr = 0x00; // general call address
+			msg.buffer = &buf[0];
+			msg.length = 1;
 
-		I2C_TRANSFER(i2c_dev, &msg, 1);
+			I2C_TRANSFER(i2c_dev, &msg, 1);
+		}
 
 		px4_i2cbus_uninitialize(i2c_dev);
 	}
