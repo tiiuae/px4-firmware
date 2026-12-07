@@ -110,16 +110,22 @@ add_test(NAME pwm_protocol_no_coloration COMMAND status_diagnostics_no_coloratio
 # Only MMIO, clock, IRQ and low-level allocation/compare calls are fixtures.
 configure_file("${PX4_SOURCE_DIR}/platforms/nuttx/NuttX/nuttx/arch/arm/include/imxrt/chip.h"
 	"${CMAKE_CURRENT_BINARY_DIR}/pwm_arch/arch/imxrt/chip.h" COPYONLY)
-add_executable(pwm_hardware_test pwm_hardware_test.cpp ../pwm_imxrt.cpp)
-add_dependencies(pwm_hardware_test prodtest_pwm_defaults)
-target_include_directories(pwm_hardware_test PRIVATE pwm_stubs stubs
-	"${CMAKE_CURRENT_BINARY_DIR}"
-	"${CMAKE_CURRENT_BINARY_DIR}/pwm_arch"
-	"${PX4_SOURCE_DIR}/platforms/nuttx/NuttX/nuttx/arch/arm/src/imxrt"
-)
-target_compile_options(pwm_hardware_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
-foreach(first pulse zero off)
-	add_test(NAME pwm_hardware_first_${first} COMMAND pwm_hardware_test ${first})
+# Match the firmware's standard C++ header restriction for the actual adapter.
+# Test fixtures themselves use host standard-library containers.
+set_source_files_properties(../pwm_imxrt.cpp PROPERTIES COMPILE_OPTIONS "-nostdinc++")
+foreach(channels 4 12)
+	add_executable(pwm_hardware_${channels}_test pwm_hardware_test.cpp ../pwm_imxrt.cpp)
+	add_dependencies(pwm_hardware_${channels}_test prodtest_pwm_defaults)
+	target_include_directories(pwm_hardware_${channels}_test PRIVATE pwm_stubs stubs
+		"${CMAKE_CURRENT_BINARY_DIR}"
+		"${CMAKE_CURRENT_BINARY_DIR}/pwm_arch"
+		"${PX4_SOURCE_DIR}/platforms/nuttx/NuttX/nuttx/arch/arm/src/imxrt"
+	)
+	target_compile_options(pwm_hardware_${channels}_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+	target_compile_definitions(pwm_hardware_${channels}_test PRIVATE TEST_PWM_CHANNELS=${channels})
+	foreach(first pulse zero off)
+		add_test(NAME pwm_hardware_${channels}_first_${first} COMMAND pwm_hardware_${channels}_test ${first})
+	endforeach()
 endforeach()
 add_test(NAME pwm_defaults COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/pwm_defaults_test.py")
 

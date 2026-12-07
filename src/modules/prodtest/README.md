@@ -25,7 +25,7 @@ The same framing also supports PWM, for example:
 
 ```text
 prodtest pwm off --request-id 002b --timeout-ms 10000
-@PT_RESULT {"v":1,"id":"002b","status":"OK","command_exit_code":null,"output":"PWM1 restored to pre-test configuration"}
+@PT_RESULT {"v":1,"id":"002b","status":"OK","command_exit_code":null,"output":"4 PWM outputs restored to pre-test configuration"}
 ```
 
 A shared parser removes request metadata before dispatching operation arguments.
@@ -206,7 +206,7 @@ Historical observations, including the round-51 spawn failure and the earlier
 Those board runs used the previous implementation and do not qualify the
 refactored image.
 
-## Direct PWM1 hardware evaluation
+## Direct PWM group hardware evaluation
 
 `CONFIG_MODULES_PRODTEST=y` includes every implemented test, including PWM.
 The module build entry point accepts only `PX4_BOARD=ssrc_salukini` or
@@ -233,17 +233,20 @@ prodtest pwm 0
 prodtest pwm off
 ```
 
-Run each command separately and observe the output. Only PWM1 is implemented in
-this stage. On the EVK, probe J45 pin 15, with ground at pin 12 or 14. Hardware
-routing comes from `GPIO_FMU_PWM1`, `GPIO_FMU_PWM1_GPIO` and the selected board's
-`timer_io_channels`/`io_timers` tables; the application does not hardcode a pad,
-GPIO port, pin number or timer instance.
+Run each command separately and observe every output. One command applies the
+same pulse width and frequency to all board-configured PWM outputs: PWM1–PWM4
+on EVK and PWM1–PWM12 on Salukini. EVK PWM5–PWM12 are not enabled. On EVK, PWM1,
+PWM2, PWM3 and PWM4 are available at J45 pins 15, 13, 11 and 9 respectively, with
+ground at pin 12 or 14. Hardware routing comes from `GPIO_FMU_PWMn`,
+`GPIO_FMU_PWMn_GPIO` and the selected board's `timer_io_channels`/`io_timers`
+tables; the application does not hardcode a pad, GPIO port, pin number or timer
+instance. Success reports the number of controlled outputs.
 
 | Argument | Behavior |
 | --- | --- |
 | Integer `1..2000` | Repeating high pulses of the requested width in microseconds |
-| `0` | Disconnect PWM from the pin and actively drive GPIO low |
-| `off` | Restore the saved pre-test pin and stopped timer configuration |
+| `0` | Disconnect PWM from all test pins and actively drive them low |
+| `off` | Restore every saved pre-test pin and stopped timer configuration |
 
 The command returns immediately. Its setting remains across shell task exits
 and disconnects until another successful PWM command or reset. There is no
@@ -251,7 +254,7 @@ expiry or interactive wait. Invalid arguments (including extra arguments,
 negative/fractional values and values above 2000) return nonzero without changing
 the output. Concurrent PWM commands return `BUSY` instead of queuing. Hardware
 failures return nonzero; an error after PWM programming begins attempts to leave
-the owned pin low. Success reports configuration, not an electrical pass result.
+all owned pins low. Success reports configuration, not an electrical pass result.
 The same PWM operation supports the tagged JSON interface through
 `production_test/uut_command.py`. Python simply appends the common request
 metadata; firmware uses one shared metadata parser and serializer. Manual
@@ -288,18 +291,21 @@ Timer event history, counter phase and status flags are not restored. The PWM
 peripheral clock remains enabled and the timer/channel stay reserved for this
 test until reboot; shared clock routing established by board startup is unchanged.
 
-The RT1189 adapter reserves PWM1's timer/channel and rejects an occupied sibling
-channel or an already running/enabled submodule. Unlike the shared initializer,
-it does not configure other submodules or enable the PWM2 output. The pin stays
-in GPIO-low mode while the period/compare registers are prepared; only then is
-PWM routed to the pin. Positive-to-positive changes use buffered compare updates
-at the next full-cycle reload; the initial values are loaded immediately before
-the counter starts. The shared `io_timer_set_enable(false, ...)` path and
-its ignored-state issue are not used or changed. PWM2's pin, compare value and
-output enable are preserved; its shared period cannot be used concurrently by
-another owner. Extending this to all supported outputs will need grouped timer
-initialization/restoration with one common width/rate, not separate per-port
-commands. This stage does not claim phase-aligned edges across future outputs.
+The RT1189 adapter validates and reserves the entire configured group before
+changing pins. It rejects externally allocated channels and already running or
+enabled submodules. Partial allocation failures release resources acquired by
+that attempt. A/B outputs share a submodule: its configuration is captured,
+initialized and restored once, while both compare registers and output enables
+are handled separately. PWM5/6 and PWM11/12 follow the board's B/A mapping.
+Pins stay in GPIO-low mode while the period/compare registers are prepared.
+All compares are written before updates are committed. Positive-to-positive
+changes use buffered compare updates at each submodule's next full-cycle reload;
+initial values load immediately before counters start. Edges and reload times
+are not guaranteed to align across submodules or peripherals. A failure during
+programming attempts to stop the whole group and drive every test pin low.
+Unused submodules and unrelated GPIO bits are preserved. The shared
+`io_timer_set_enable(false, ...)` path and its ignored-state issue are not used
+or changed. Resource reservations remain until reboot.
 
 Board qualification must cover repeated `0 -> 1000 -> 1500 -> 2000 -> 0 -> off`
 sequences, first-command `0`/`off`, short pulse widths (especially 1 microsecond),
@@ -435,7 +441,7 @@ cmake --build /tmp/prodtest-stage1-build -j 4
 ctest --test-dir /tmp/prodtest-stage1-build --output-on-failure
 ```
 
-The suite contains 27 checks. Three PWM protocol checks cover metadata stripping,
+The suite contains 30 checks. Three PWM protocol checks cover metadata stripping,
 correlated success/failure results, invalid input without hardware access, busy
 ownership, deadlines without automatic output rollback, diagnostics gating and
 shared manual/framed state. A MAVLink HIL stream check compiles the actual
@@ -443,17 +449,20 @@ shared manual/framed state. A MAVLink HIL stream check compiles the actual
 function-range flags and forwarded output data. The stream uses the constants
 from `actuator_motors`, so a minimal build does not require the mixer library's
 generated function enum or its flight parameter definitions. This does not
-enable any actuator-control module. Nine PWM checks cover real command dispatch,
+enable any actuator-control module. PWM checks cover real command dispatch,
 strict argument bounds and no hardware access on invalid input, repeated calls,
 concurrent-command rejection, backend errors, capture-once restoration (including
 first-command zero/off), GPIO-low sequencing, counter conversion and buffered compare writes,
-neighboring register preservation, injected allocation/clock/compare/mux failures,
+four- and twelve-output groups, A/B compare mapping, unused register preservation,
+partial-allocation rollback and injected clock/compare/mux failures,
 build-time YAML extraction, unconditional PWM source inclusion and driver-conflict
 checks. Configuration fixtures accept both supported products and reject an
 unsupported SSRC product and a different vendor with the same model name;
 negative checks verify the intended error message. The
 actual RT1189 adapter compiles against the real NuttX register/pinset headers;
-only MMIO, clock, IRQ and allocation entry points are fixtures. The board
+its host builds also use `-nostdinc++` to catch dependencies on unavailable C++
+standard-library headers. Only MMIO, clock, IRQ and allocation entry points are
+fixtures. The board
 configuration checks also require exclusive PWM ownership. These tests are
 separate from the twelve existing identity/status/shell checks. Three additional `protocol_diag_*`
 checks verify opt-in collection, duplicate/missing-option rejection, disabled-

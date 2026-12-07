@@ -159,6 +159,7 @@ static unsigned pwm_calls, pwm_width;
 static bool pwm_restore, pwm_overlap;
 static int pwm_result;
 static uint64_t fixture_pwm_duration;
+unsigned prodtest::pwm_channel_count() { return 4; }
 int prodtest::pwm_apply(unsigned pulse_us, bool restore)
 {
 	++pwm_calls;
@@ -221,7 +222,7 @@ static int pwm_tests()
 	assert(output.find("FAILED (-5)") != std::string::npos);
 	pwm_result = 0;
 	invoke({"prodtest", "pwm", "0"}, 0);
-	assert(output.find("PWM1=0 us, frequency=400 Hz (GPIO low)") != std::string::npos);
+	assert(output.find("4 PWM outputs=0 us, frequency=400 Hz (GPIO low)") != std::string::npos);
 	assert(guid_calls == 0);
 	puts("PWM CLI: dispatch, validation, repeated commands, BUSY and errors passed");
 	return 0;
@@ -236,12 +237,12 @@ static int pwm_protocol_tests()
 		auto words = request;
 		words[2] = std::to_string(width);
 		const auto wire = invoke(words, 0);
-		assert(wire.find(prefix + "OK\",\"command_exit_code\":null,\"output\":\"PWM1=" + std::to_string(width)) == 0);
+		assert(wire.find(prefix + "OK\",\"command_exit_code\":null,\"output\":\"4 PWM outputs=" + std::to_string(width)) == 0);
 		assert(pwm_width == width && !pwm_restore);
 		assert(wire.find('\n') == wire.size() - 1);
 	}
 	const auto off = invoke({"prodtest", "pwm", "off", "--request-id", "002a", "--timeout-ms", "10"}, 0);
-	assert(pwm_restore && off.find("PWM1 restored to pre-test configuration") != std::string::npos);
+	assert(pwm_restore && off.find("4 PWM outputs restored to pre-test configuration") != std::string::npos);
 	assert(invoke({"prodtest", "pwm", "--timeout-ms", "10", "1500", "--request-id", "002a"}, 0).find(prefix + "OK") == 0);
 	const unsigned before = pwm_calls;
 	for (const std::string value : {"-1", "+1", "1.5", "", "2001", "99999999999999999999"}) {

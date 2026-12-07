@@ -248,6 +248,22 @@ or reset. The request timeout bounds execution checks, not the output lifetime;
 a timeout/lost response can leave the requested output applied. No rollback or
 automatic resend is performed.
 
+For repeated PWM on/off operation, run from this directory:
+
+```sh
+uv run --locked python test_pwm_loop.py --rounds 100
+```
+
+Each round sends `prodtest pwm 1500` followed by `prodtest pwm off`. The script
+waits one second between commands, including between rounds, and ends with
+`off`. Each command uses a fresh runner process and the existing station
+configuration. It stops on an unexpected failure without retrying; failure or interruption
+can leave PWM active. Expected-failure checks send the first command only.
+Each call logs host launch/completion UTC timestamps with millisecond precision.
+The requested and measured waits, start-to-start intervals and gaps from the
+previous process completion are logged using a monotonic clock. These measure
+host process timing, not the exact command arrival or PWM transition on the DUT.
+
 Firmware status tokens are validated as 1–48 uppercase letters/digits/underscores
 starting with a letter, rather than a per-operation status whitelist. `OK` still
 requires a string output; other statuses require null output and a bounded

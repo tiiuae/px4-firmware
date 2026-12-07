@@ -35,6 +35,11 @@
 
 extern "C" __EXPORT int prodtest_main(int argc, char *argv[]);
 
+/**
+ * Print identifiers and sample ages for published instances of a sensor topic.
+ *
+ * @return Number of published instances found; zero also prints not published.
+ */
 template<typename T>
 static int print_instances(const orb_metadata *meta)
 {
@@ -58,6 +63,9 @@ static int print_instances(const orb_metadata *meta)
 	return found;
 }
 
+/**
+ * Print command usage, deriving the PWM upper limit from the shared constant.
+ */
 static void usage()
 {
 	PRINT_MODULE_DESCRIPTION(
@@ -72,7 +80,7 @@ sensor topic instances (device id and age of the latest sample).
 	PRINT_MODULE_USAGE_COMMAND_DESCR("ver", "Read the PX4 GUID directly from the board API");
 	char pwm_description[112];
 	snprintf(pwm_description, sizeof(pwm_description),
-		 "PWM1: <0..%u> microseconds, or off to restore pre-test state", prodtest::PwmMaxPulseUs);
+		 "All board PWM outputs: <0..%u> microseconds, or off to restore pre-test state", prodtest::PwmMaxPulseUs);
 	PRINT_MODULE_USAGE_COMMAND_DESCR("pwm", pwm_description);
 	PX4_INFO_RAW("  ver --request-id <hhhh> --timeout-ms <1..4294967295> [--diag]: tagged JSON result\n");
 }
@@ -88,7 +96,13 @@ pthread_mutex_t result_mutex = PTHREAD_MUTEX_INITIALIZER;
 class OperationGuard
 {
 public:
+	/**
+	 * Attempt nonblocking ownership of a production operation; never queue.
+	 */
 	OperationGuard() : acquired(operation_active.fetch_or(1) == 0) {}
+	/**
+	 * Release operation ownership only when this guard acquired it.
+	 */
 	~OperationGuard() { if (acquired) { operation_active.store(0); } }
 	const bool acquired;
 };
@@ -127,6 +141,9 @@ private:
 };
 #endif
 
+/**
+ * Check whether a non-null request ID contains exactly four lowercase hex digits.
+ */
 bool valid_request_id(const char *id)
 {
 	if (strlen(id) != 4) { return false; }
@@ -138,6 +155,13 @@ bool valid_request_id(const char *id)
 	return true;
 }
 
+/**
+ * Parse a decimal timeout without overflowing uint32_t.
+ *
+ * @param text Non-null decimal millisecond string.
+ * @param timeout Parsed value; meaningful only when the function returns true.
+ * @return True for an integer in the range 1..UINT32_MAX.
+ */
 bool parse_timeout(const char *text, uint32_t &timeout)
 {
 	uint32_t value = 0;
@@ -205,6 +229,14 @@ private:
 	size_t _length {0};
 };
 
+/**
+ * Serialize and flush one bounded JSON result under the shared output lock.
+ *
+ * Null ID or payload pointers become JSON null; a null message is omitted.
+ * No partial frame is printed when buffer construction fails.
+ *
+ * @return 0 only when an OK result was written and flushed; otherwise 1.
+ */
 int result(const char *id, const char *status, const char *payload, const char *message = nullptr)
 {
 	ResultFrame frame;
@@ -227,8 +259,12 @@ int result(const char *id, const char *status, const char *payload, const char *
 	return written && flushed && strcmp(status, "OK") == 0 ? 0 : 1;
 }
 
-// Taking the buffer by array reference preserves its exact size at compile time.
-// Both CLI forms use the same board call and acceptance checks.
+/**
+ * Read the board GUID directly and validate its exact length and termination.
+ *
+ * @param guid Fixed-size destination shared by manual and framed command paths.
+ * @return True when the board API returns the expected complete GUID string.
+ */
 bool read_guid(char (&guid)[PX4_GUID_FORMAT_SIZE])
 {
 	const int length = board_get_px4_guid_formated(guid, sizeof(guid));
@@ -236,6 +272,18 @@ bool read_guid(char (&guid)[PX4_GUID_FORMAT_SIZE])
 	       && strnlen(guid, sizeof(guid)) == PX4_GUID_FORMAT_SIZE - 1;
 }
 
+/**
+ * Parse common framing metadata and dispatch a supported production operation.
+ *
+ * Compacts argv in place to remove request metadata before operation dispatch.
+ * Rejects overlapping framed operations without queuing. Deadlines detect
+ * operation overruns but cannot preempt hardware calls; a timed-out PWM change
+ * is not rolled back. Emits a correlated JSON result when a valid ID is available.
+ *
+ * @param argc Complete command argument count, including framing metadata.
+ * @param argv Writable argument-pointer array with its terminating null slot.
+ * @return 0 for a successfully emitted OK result, otherwise 1.
+ */
 int protocol_command(int argc, char *argv[])
 {
 	const char *id = nullptr;
@@ -356,6 +404,14 @@ int protocol_command(int argc, char *argv[])
 }
 } // namespace
 
+/**
+ * Dispatch manual status/ver/PWM commands or tagged production requests.
+ *
+ * Framing metadata is detected before manual PWM dispatch. Status retains its
+ * legacy manual handling; manual and framed PWM calls share one implementation.
+ *
+ * @return 0 on command success, otherwise 1.
+ */
 int prodtest_main(int argc, char *argv[])
 {
 	// Detect framing before manual dispatch. Status retains its legacy handling

@@ -17,6 +17,9 @@ namespace
 px4::atomic<unsigned> active {0};
 }
 
+/**
+ * Validate the pulse width/off argument, acquire PWM ownership and format the result.
+ */
 PwmReply pwm_request(int argc, char *argv[])
 {
 	PwmReply reply;
@@ -63,10 +66,10 @@ PwmReply pwm_request(int argc, char *argv[])
 		snprintf(reply.text, sizeof(reply.text), "FAILED (%d)", ret);
 
 	} else if (restore) {
-		snprintf(reply.text, sizeof(reply.text), "PWM1 restored to pre-test configuration");
+		snprintf(reply.text, sizeof(reply.text), "%u PWM outputs restored to pre-test configuration", pwm_channel_count());
 
 	} else {
-		snprintf(reply.text, sizeof(reply.text), "PWM1=%u us, frequency=%u Hz%s", pulse_us,
+		snprintf(reply.text, sizeof(reply.text), "%u PWM outputs=%u us, frequency=%u Hz%s", pwm_channel_count(), pulse_us,
 			 PwmDefaultRateHz, pulse_us == 0 ? " (GPIO low)" : "");
 	}
 
@@ -74,6 +77,9 @@ PwmReply pwm_request(int argc, char *argv[])
 	return reply;
 }
 
+/**
+ * Print the shared PWM request result and convert its status to a shell exit code.
+ */
 int pwm_command(int argc, char *argv[])
 {
 	const auto reply = pwm_request(argc, argv);
