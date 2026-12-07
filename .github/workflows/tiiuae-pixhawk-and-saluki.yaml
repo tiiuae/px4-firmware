@@ -47,7 +47,7 @@ permissions:
   packages: write
 
 env:
-  saluki_nxp_bootloader: "ghcr.io/tiiuae/saluki_bootloader_v2:sha-fabb46c"
+  saluki_nxp_bootloader: "ghcr.io/tiiuae/saluki_bootloader_v2:sha-15c70aa"
   saluki_fpga_repo: "ghcr.io/tiiuae/saluki-fpga"
   saluki_pi_fpga_version: "4.32.0"
   saluki_v2_fpga_version: "4.32.0"
