@@ -7,7 +7,7 @@
 /**
  * @file prodtest_main.cpp
  *
- * Production test helper: reads the board GUID and summarizes sensor topics.
+ * Production test helper: identity, sensor summary, PWM and UART echo control.
  */
 
 #if defined(PRODTEST_LEAK_DIAGNOSTICS)
@@ -32,6 +32,7 @@
 #include <uORB/topics/sensor_mag.h>
 
 #include "pwm.hpp"
+#include "uart.hpp"
 
 extern "C" __EXPORT int prodtest_main(int argc, char *argv[]);
 
@@ -71,8 +72,8 @@ static void usage()
 	PRINT_MODULE_DESCRIPTION(
 		R"DESCR_STR(
 ### Description
-Production test helper. Reads the PX4 GUID directly and prints published
-sensor topic instances (device id and age of the latest sample).
+Production test helper. Reads the PX4 GUID, summarizes sensor topics,
+controls PWM and runs raw binary UART echo on reviewed board ports.
 )DESCR_STR");
 
 	PRINT_MODULE_USAGE_NAME("prodtest", "system");
@@ -82,6 +83,7 @@ sensor topic instances (device id and age of the latest sample).
 	snprintf(pwm_description, sizeof(pwm_description),
 		 "All board PWM outputs: <0..%u> microseconds, or off to restore pre-test state", prodtest::PwmMaxPulseUs);
 	PRINT_MODULE_USAGE_COMMAND_DESCR("pwm", pwm_description);
+	PRINT_MODULE_USAGE_COMMAND_DESCR("uart", "start <LPUARTn> [--baud <rate>], stop, status or list");
 	PX4_INFO_RAW("  ver --request-id <hhhh> --timeout-ms <1..4294967295> [--diag]: tagged JSON result\n");
 }
 
@@ -340,7 +342,8 @@ int protocol_command(int argc, char *argv[])
 
 	const bool identity = strcmp(argv[1], "ver") == 0;
 	const bool pwm = strcmp(argv[1], "pwm") == 0;
-	const bool supported = identity || pwm;
+	const bool uart = strcmp(argv[1], "uart") == 0;
+	const bool supported = identity || pwm || uart;
 
 	if (!supported) {
 		return result(id, "UNSUPPORTED_COMMAND", nullptr, "This operation does not support the result protocol.");
@@ -370,6 +373,18 @@ int protocol_command(int argc, char *argv[])
 		return result(id, "EXEC_TIMEOUT", nullptr, identity ?
 			      "Deadline expired before GUID read; no operation started." :
 			      "Deadline expired before dispatch; no operation started.");
+	}
+
+	if (uart) {
+		const auto reply = prodtest::uart_request(command_argc, argv, deadline);
+
+		if (strcmp(reply.status, "OK") == 0 && hrt_absolute_time() >= deadline) {
+			return result(id, "EXEC_TIMEOUT", nullptr,
+				      "UART control returned after deadline; echo may be active or already stopped. Check prodtest uart status/stop.");
+		}
+
+		return strcmp(reply.status, "OK") == 0 ? result(id, reply.status, reply.text) :
+		       result(id, reply.status, nullptr, reply.text);
 	}
 
 	if (pwm) {
@@ -405,10 +420,10 @@ int protocol_command(int argc, char *argv[])
 } // namespace
 
 /**
- * Dispatch manual status/ver/PWM commands or tagged production requests.
+ * Dispatch manual status/ver/PWM/UART commands or tagged production requests.
  *
- * Framing metadata is detected before manual PWM dispatch. Status retains its
- * legacy manual handling; manual and framed PWM calls share one implementation.
+ * Framing metadata is detected before manual PWM/UART dispatch. Status retains
+ * its legacy handling; manual/framed controls share each subsystem's handler.
  *
  * @return 0 on command success, otherwise 1.
  */
@@ -427,6 +442,16 @@ int prodtest_main(int argc, char *argv[])
 
 	if (argc > 1 && strcmp(argv[1], "pwm") == 0) {
 		return prodtest::pwm_command(argc, argv);
+	}
+
+	if (argc > 1 && strcmp(argv[1], "uart") == 0) {
+		const auto reply = prodtest::uart_request(argc, argv);
+		// Status/counters can exceed PX4's short raw-log formatting buffer.
+		pthread_mutex_lock(&result_mutex);
+		fprintf(stdout, "%s\n", reply.text);
+		fflush(stdout);
+		pthread_mutex_unlock(&result_mutex);
+		return strcmp(reply.status, "OK") == 0 ? 0 : 1;
 	}
 
 	if (argc > 2 && strcmp(argv[1], "status") != 0) {

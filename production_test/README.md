@@ -47,6 +47,87 @@ hardware and Windows/TestStand qualification remain separate. The existing EVK
 production-test upload recipe. Confirm the EVK bootloader/upload workflow before
 flashing. This port preserves existing bootloader metadata and binaries.
 
+## UART echo verification
+
+Firmware commands are `prodtest uart start LPUART1`, `prodtest uart stop`,
+`prodtest uart status` and `prodtest uart list`. Only one port runs at a time;
+a valid start on another port automatically stops the previous one. The EVK
+allowlist currently contains only LPUART1 (`/dev/ttyS1`). Final Salukini UART
+mappings remain unreviewed and unavailable; the service is shared and table driven.
+
+The EVK uses J53 MCU-Link's primary VCOM for data (confirmed as host
+`/dev/ttyACM0`), with the secondary VCOM carrying the LPUART12 debug console
+(confirmed as `/dev/ttyACM1`). Use a USB data cable to J53, with JP2/JP3 open;
+JP7 must be open for the secondary/debug VCOM. Host device numbers may change;
+verify the selected endpoint. Do not connect the FTDI cable to the conflicting
+LPUART3/SD-power pins for this test.
+
+Use the existing project environment (`cd production_test` then `uv sync
+--locked`) for PySerial and, for managed runs, pymavlink. Commands below are run
+from the repository root with that environment's Python, e.g.
+`production_test/.venv/bin/python` on Linux. On the Ubuntu host, a terminal must
+release the UART data port before the script opens it. Windows COM endpoints
+are also accepted, but Windows/hardware qualification remains outstanding.
+
+For a manual first test, start echo from the debug console or existing
+USB/Ethernet MAVLink shell:
+
+```sh
+prodtest uart start LPUART1
+```
+
+Then on the host:
+
+```sh
+production_test/.venv/bin/python production_test/uart_echo.py --port /dev/ttyACM0
+```
+
+The defaults exchange 20 blocks of 1024 bytes at 115200, 8N1 without flow
+control. Each block contains a changing sequence and deterministic binary data;
+blocks of at least 264 bytes include all byte values, including NUL/CR/LF/XON/
+XOFF/0xff. The script handles partial reads/writes, compares every byte, rejects
+extra data and bounds each exchange by `--timeout` seconds (default 3). PASS
+returns 0, test/dependency/I/O failure returns 1, argument errors return 2 and
+interruption returns 130. In manual mode the service remains running afterward.
+Use the control shell to finish:
+
+```sh
+prodtest uart stop
+prodtest uart status
+```
+
+For automatic lifecycle control, supply a station JSON for the **separate
+MAVLink control connection**, such as the existing Ethernet station configuration:
+
+```sh
+production_test/.venv/bin/python production_test/uart_echo.py \
+  --port /dev/ttyACM0 --uart LPUART1 --station production_test/station.json
+```
+
+The script opens the data channel, requests echo startup using the tagged
+protocol, checks the echoes, and attempts global stop in a finally block even
+after a lost start acknowledgment or failed comparison. A stop failure prevents
+PASS and requires checking device status. A data-port open failure does not
+submit start or stop. Managed mode takes ownership of the global echo session;
+do not run another UART controller concurrently. Host process termination or
+control-link loss can prevent cleanup; use `prodtest uart stop` after recovery.
+The MCU-Link raw UART VCOM channels are not MAVLink control endpoints.
+
+Options include `--baud`, `--rounds`, `--block-size` (1..16384) and `--timeout`.
+Choose a timeout sufficient for the payload and baud rate. Stop-and-wait blocks
+check integrity and are not a sustained full-duplex throughput qualification.
+The control/start acknowledgment confirms readiness, not hardware acceptance;
+the new echo firmware and host script still require EVK board validation.
+
+Host regression cases run without serial hardware/dependencies:
+
+```sh
+python3 -m unittest production_test.test_uart_echo
+```
+
+They also run in the standalone firmware host suite documented in
+[`src/modules/prodtest/README.md`](../src/modules/prodtest/README.md#host-regression-checks).
+
 ## Runner overview
 
 Stage 3 adds `uut_command.py`, the JSON entry point for the identity pilot.

@@ -155,6 +155,21 @@ uint64_t hrt_absolute_time()
 	return now;
 }
 #include "../prodtest_main.cpp"
+static std::vector<std::string> uart_arguments;
+static uint64_t uart_deadline;
+static uint64_t fixture_uart_duration;
+static const char *uart_status = "OK";
+prodtest::UartReply prodtest::uart_request(int argc, char *argv[], uint64_t deadline)
+{
+	uart_arguments.clear();
+	for (int i = 0; i < argc; ++i) { uart_arguments.emplace_back(argv[i]); }
+	uart_deadline = deadline;
+	fixture_now += fixture_uart_duration;
+	UartReply reply;
+	reply.status = uart_status;
+	snprintf(reply.text, sizeof(reply.text), "UART echo: stopped\nActive port: none");
+	return reply;
+}
 static unsigned pwm_calls, pwm_width;
 static bool pwm_restore, pwm_overlap;
 static int pwm_result;
@@ -467,6 +482,28 @@ static int protocol_diagnostic_tests()
 
 int main(int argc, char *argv[])
 {
+	if (argc > 1 && strcmp(argv[1], "uart") == 0) {
+		const auto text = invoke({"prodtest", "uart", "status"}, 0);
+		assert(text == "UART echo: stopped\nActive port: none\n");
+		assert(uart_arguments == std::vector<std::string>({"prodtest", "uart", "status"}));
+		assert(uart_deadline == 0);
+		const auto framed = invoke({"prodtest", "uart", "start", "LPUART1", "--baud", "115200",
+			"--request-id", "002a", "--timeout-ms", "3000"}, 0);
+		assert(framed.find("\"status\":\"OK\"") != std::string::npos);
+		assert(framed.find("\"id\":\"002a\"") != std::string::npos);
+		assert(uart_arguments == std::vector<std::string>({"prodtest", "uart", "start", "LPUART1", "--baud", "115200"}));
+		assert(uart_deadline == fixture_now + 3000000);
+		uart_status = "OPERATION_FAILED";
+		const auto failed = invoke({"prodtest", "uart", "stop", "--request-id", "002b", "--timeout-ms", "3000"}, 1);
+		assert(failed.find("\"status\":\"OPERATION_FAILED\"") != std::string::npos);
+		assert(failed.find("\"output\":null") != std::string::npos);
+		uart_status = "OK";
+		fixture_uart_duration = 3000000;
+		const auto late = invoke({"prodtest", "uart", "start", "LPUART1", "--request-id", "002c", "--timeout-ms", "3000"}, 1);
+		assert(late.find("\"status\":\"EXEC_TIMEOUT\"") != std::string::npos);
+		assert(late.find("echo may be active or already stopped") != std::string::npos);
+		return 0;
+	}
 	if (argc > 1 && strcmp(argv[1], "pwm-protocol") == 0) { return pwm_protocol_tests(); }
 	if (argc > 1 && strcmp(argv[1], "pwm") == 0) { return pwm_tests(); }
 	if (argc > 1) { return strcmp(argv[1], "diag") == 0 ? protocol_diagnostic_tests() : protocol_tests(); }

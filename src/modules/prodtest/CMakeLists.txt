@@ -39,6 +39,10 @@ add_custom_command(OUTPUT "${pwm_default_header}"
 	DEPENDS generate_pwm_defaults.py "${PX4_SOURCE_DIR}/src/drivers/pwm_out/module.yaml"
 	VERBATIM)
 target_sources(modules__prodtest PRIVATE pwm.cpp pwm_imxrt.cpp "${pwm_default_header}")
+target_sources(modules__prodtest PRIVATE uart.cpp uart_ports.cpp uart_nuttx.cpp)
+if("${PX4_BOARD}" STREQUAL "ssrc_imxrt1180-evk")
+	target_compile_definitions(modules__prodtest PRIVATE PRODTEST_UART_EVK)
+endif()
 target_include_directories(modules__prodtest PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
 # Keep development monitoring separate from GUID retrieval and compile it out

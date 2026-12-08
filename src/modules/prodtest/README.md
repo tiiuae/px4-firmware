@@ -1,4 +1,86 @@
-# Production-test identity, PWM and sensor summary
+# Production-test identity, PWM, UART echo and sensor summary
+
+## UART echo
+
+```sh
+prodtest uart list
+prodtest uart start LPUART1
+prodtest uart status
+prodtest uart stop
+```
+
+The EVK production image exposes **LPUART1**, device `/dev/ttyS1`, through
+MCU-Link's primary VCOM at J53. In the confirmed host session it was
+`/dev/ttyACM0`; the secondary VCOM `/dev/ttyACM1` carried the LPUART12 debug
+console (`/dev/ttyS0`). Host device numbers may change. The user verified
+board-to-host transmission using `echo UART1_CHECK > /dev/ttyS1`; this is not
+hardware validation of the new echo service. No external FTDI cable is needed.
+LPUART3's SD-power/shared-pin conflict excludes it from the test port table.
+
+Names identify hardware peripherals, not ttyS indices. `uart_ports.cpp` holds
+the board-specific allowlist, separate from the shared echo/lifecycle code.
+The final Salukini profile deliberately reports zero reviewed UART test ports
+until its physical mappings and ownership have been checked. Add the other six
+product ports to the appropriate board table only after reviewing their pins,
+driver/device numbering, clocks, voltage levels and competing services. No
+per-port echo implementation is required. Do not expose a debug console or
+an occupied UART merely because its driver is enabled. The selected port must
+remain exclusively available to prodtest; other applications must not open it.
+
+`start` defaults to 115200 baud, 8N1 with hardware/software flow control off.
+Supported rates are 9600, 19200, 38400, 57600, 115200, 230400, 460800 and
+921600; use `prodtest uart start LPUART1 --baud 57600` to select another.
+These are selectable settings, not claims of hardware qualification at each rate.
+Readiness is acknowledged only after the worker opens/configures/flushes the
+port. A separate task then echoes arbitrary binary bytes, including NUL, CR/LF,
+XON/XOFF and 0xff, without line processing, prefixes or test-UART diagnostics.
+The host performs data comparison and decides pass/fail.
+
+Only one echo task is active. Starting another reviewed port stops and cleans
+up the old port before opening the new one; its final RX/TX counts appear in
+the startup response. Invalid port names, baud rates or arguments leave the
+active session untouched. Repeating start with the same port/settings preserves
+the session and counters; changing settings restarts it. Concurrent UART control
+requests return BUSY. A new-port startup failure after a successful stop leaves
+the old port stopped; there is no automatic rollback/restart.
+
+`stop` takes no port argument and is idempotent. Success means the worker has
+closed its UART after restoring saved termios settings and has reached task exit;
+status then reports `UART echo: stopped` and `Active port: none`. The last port,
+baud, RX/TX counts and error numbers remain available. RX counts bytes read;
+TX counts bytes accepted by write(), not delivery over the wire. Stop discards
+pending test data, so finish the host comparison before stopping. A restoration,
+flush or close failure latches an error and blocks new starts until reboot.
+I/O failures terminate echo and retain their errno; a clean stop can acknowledge
+cleanup afterward. Negative command outcomes return nonzero.
+
+The control wait budget is two seconds, capped by a shorter framed deadline.
+The worker uses nonblocking I/O, 20 ms poll intervals and a one-second TX
+no-progress timeout. Driver setup/restoration calls are not forcibly preempted;
+a control timeout can leave the task starting/stopping, and callers must check
+status or retry stop. The implementation never reports stopped merely because a
+timeout elapsed and never force-deletes a task. These are bounded software waits,
+not a hard real-time qualification.
+
+The worker opens its own UART after closing inherited standard descriptors in
+its independent NuttX task group. It retains no MAVLink shell pipe endpoint,
+does not print from the background task, and persists across shell disconnects.
+Stop, switching ports or reboot ends the session. UART state belongs to this
+service; `prodtest uart status`, not the legacy sensor `prodtest status`, checks it.
+
+All four UART actions support the existing tagged result protocol, for example:
+
+```sh
+prodtest uart start LPUART1 --request-id 002c --timeout-ms 3000
+prodtest uart stop --request-id 002d --timeout-ms 3000
+```
+
+The request deadline covers the control action, not the echo session lifetime.
+Result statuses include OK, BUSY, INVALID_COMMAND, OPERATION_FAILED and
+EXEC_TIMEOUT. A lost startup acknowledgment does not prove that echo failed to
+start: issue stop and inspect status before abandoning a session.
+
+For host verification, see [production_test/README.md](../../../production_test/README.md#uart-echo-verification).
 
 `prodtest ver` calls `board_get_px4_guid_formated()` directly in the current
 `prodtest` task. It uses the same public board identity API as `ver px4guid`.
@@ -21,7 +103,7 @@ prodtest ver --request-id 002a --timeout-ms 10000
 @PT_RESULT {"v":1,"id":"002a","status":"OK","command_exit_code":null,"output":"PX4GUID: <board-guid>\n"}
 ```
 
-The same framing also supports PWM, for example:
+The same framing also supports UART (above) and PWM, for example:
 
 ```text
 prodtest pwm off --request-id 002b --timeout-ms 10000
@@ -48,11 +130,11 @@ one. Failure responses have `output:null` and a fixed, bounded `message`.
 | --- | --- |
 | `OK` | The requested operation completed within the checked budget. GUID output passed API validation; PWM output describes the applied setting. Hardware acceptance remains with the caller. |
 | `INVALID_COMMAND` | Invalid/missing/duplicate metadata or invalid operation arguments. The requested hardware operation was not started. |
-| `UNSUPPORTED_COMMAND` | Valid metadata on an operation without a framed handler in this build. `ver` and `pwm` are supported. |
-| `BUSY` | Framed operation ownership or PWM resources are busy. No work was queued. |
-| `OPERATION_FAILED` | The PWM backend returned a hardware/configuration error; the message includes its error code. |
+| `UNSUPPORTED_COMMAND` | Valid metadata on an operation without a framed handler in this build. `ver`, `pwm` and `uart` are supported. |
+| `BUSY` | Framed operation ownership, PWM resources or UART control is busy. No work was queued. |
+| `OPERATION_FAILED` | A PWM backend or UART lifecycle/I/O operation failed; the message includes error details. |
 | `GUID_READ_FAILED` | The board API returned an invalid count or termination. This is a direct-API failure, with no fabricated child exit code. |
-| `EXEC_TIMEOUT` | The deadline expired before dispatch, or the direct call/validation returned at or after the deadline. No child or capture resources remain. |
+| `EXEC_TIMEOUT` | The operation deadline expired. GUID/PWM calls report checked overruns; UART control can leave a worker starting/stopping, requiring status/stop as described above. |
 
 Malformed requests preserve a valid unique request ID when available. An absent,
 invalid or duplicated ID is represented by JSON `null`; receivers must treat it
@@ -441,7 +523,17 @@ cmake --build /tmp/prodtest-stage1-build -j 4
 ctest --test-dir /tmp/prodtest-stage1-build --output-on-failure
 ```
 
-The suite contains 30 checks. Three PWM protocol checks cover metadata stripping,
+The suite contains 41 checks. Eleven UART checks cover manual/framed dispatch with
+diagnostics enabled/disabled, the actual echo engine over Linux PTYs, two-port
+switching, raw binary/fragmented I/O, same-port idempotence, invalid requests
+preserving a session, baud restart, startup/TX timeouts, concurrent control,
+cleanup-before-exit ordering, termios restoration, 50 repeated start/echo/stop
+cycles without descriptor growth, and injected spawn/open/setup/write/flush/restore/
+close failures. Adapter checks exercise actual NuttX spawn arguments and stdio
+release with controlled OS calls; mapping checks distinguish EVK from final
+Salukini. Python cases test comparison, partial I/O, corruption/extra data/timeouts,
+command failures and managed cleanup after a lost start acknowledgment. No board
+is contacted by these checks. Three PWM protocol checks cover metadata stripping,
 correlated success/failure results, invalid input without hardware access, busy
 ownership, deadlines without automatic output rollback, diagnostics gating and
 shared manual/framed state. A MAVLink HIL stream check compiles the actual
