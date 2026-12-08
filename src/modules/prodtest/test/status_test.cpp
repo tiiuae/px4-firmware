@@ -482,6 +482,28 @@ static int protocol_diagnostic_tests()
 
 int main(int argc, char *argv[])
 {
+	if (argc > 1 && strcmp(argv[1], "reversetext") == 0) {
+		assert(invoke({"prodtest", "reversetext", "ABC123"}, 0) == "321CBA\n");
+		assert(invoke({"prodtest", "reversetext", "x"}, 0) == "x\n");
+		std::string maximum;
+		for (unsigned i = 0; i < 128; ++i) { maximum += "Ab9z0C"[i % 6]; }
+		for (unsigned i = 0; i < 100; ++i) {
+			assert(invoke({"prodtest", "reversetext", maximum}, 0) == std::string(maximum.rbegin(), maximum.rend()) + "\n");
+		}
+		assert(output.empty()); // No PX4 raw-log buffer or diagnostics on success.
+		for (const std::string &bad : std::vector<std::string>{"", "a b", "a;b", "A_B", "a\nb", "a\rb", "\xc3\xa4", std::string(129, 'a')}) {
+			output.clear();
+			assert(invoke({"prodtest", "reversetext", bad}, 1).empty());
+			assert(output.find("expected one payload") != std::string::npos);
+		}
+		assert(invoke({"prodtest", "reversetext"}, 1).empty());
+		assert(invoke({"prodtest", "reversetext", "ABC", "extra"}, 1).empty());
+		const auto tagged = invoke({"prodtest", "reversetext", "ABC123", "--request-id", "002a", "--timeout-ms", "3000"}, 1);
+		assert(tagged.find("\"status\":\"UNSUPPORTED_COMMAND\"") != std::string::npos);
+		assert(tagged.find("321CBA") == std::string::npos);
+		assert(guid_calls == 0 && uart_arguments.empty() && pwm_calls == 0);
+		return 0;
+	}
 	if (argc > 1 && strcmp(argv[1], "uart") == 0) {
 		const auto text = invoke({"prodtest", "uart", "status"}, 0);
 		assert(text == "UART echo: stopped\nActive port: none\n");

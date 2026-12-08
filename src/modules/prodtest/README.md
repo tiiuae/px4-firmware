@@ -1,5 +1,53 @@
 # Production-test identity, PWM, UART echo and sensor summary
 
+## Debug-console text reversal
+
+```sh
+prodtest reversetext ABC123
+# Output: 321CBA
+```
+
+`reversetext` accepts exactly one payload of 1..128 ASCII letters/digits. It
+prints only the reversed payload plus a newline, with no additional background
+task, UART ownership change, console takeover or log suppression. Invalid input
+returns nonzero without a reversed response. The implementation uses bounded
+stack storage and writes directly through stdio to avoid PX4 raw-log truncation;
+its output lock does not prevent unrelated firmware traces from being inserted.
+It is included for both EVK and Salukini and operates on the calling shell.
+It does not support tagged request metadata or `--diag`.
+
+The separate host [`debug_uart_test.py`](../../../production_test/debug_uart_test.py)
+invokes it through the physical debug UART. It sends a fixed, versioned set of
+320 unique 64-character alphanumeric payloads in file order: 20,480 payload
+characters in each direction. No random generation or runtime candidate skipping
+occurs. The checked-in `debug_uart_payloads.txt` set is hash-validated and each
+reversal is checked against the entire echoed command to reject an echo-only
+match. Canonical LF hashing permits equivalent Windows CRLF checkouts.
+
+JSONL logging is disabled by default; `--log <new-file.jsonl>` enables capture of
+all received bytes for issue analysis without overwriting existing files. The
+host incrementally filters recognized ESC-based ANSI controls. Matcher version 2 first consumes the complete
+device command echo and its terminating LF, then starts a separate ordered
+subsequence matcher for the reversed response amid arbitrary additional text.
+Command-echo characters never count toward the response. Device shell echo must
+remain enabled. A contiguous subsequent `saluki>` at the start of a line (optional
+leading whitespace) is required before advancing; scattered diagnostic letters
+cannot satisfy the prompt. Inserted ordinary text inside a prompt causes a
+conservative failure rather than a false synchronization. Match positions are
+reset for every block; there are no automatic retries. Initial queued output is consumed (and captured when logging is enabled) without waiting for the
+console to become quiet. Timeouts and raw receive limits bound synchronization
+and each command exchange. Malformed/overlong controls fail with evidence.
+
+This is a debug-console functional test, not exact binary integrity testing.
+Unrelated text within the response can still mask some missing/corrupted response
+characters under subsequence matching. Counters for nonmatching filtered bytes
+include normal command echo, prompts and traces; they are not UART error counts.
+An echo-only stream cannot pass the reviewed payloads. Normal diagnostics and
+the interactive shell remain enabled, and there is no test service to stop.
+See [host instructions](../../../production_test/README.md#debug-uart-functional-test)
+for invocation and capture details. Firmware-build and EVK validation of this
+new command/script remain required.
+
 ## UART echo
 
 ```sh
@@ -523,7 +571,15 @@ cmake --build /tmp/prodtest-stage1-build -j 4
 ctest --test-dir /tmp/prodtest-stage1-build --output-on-failure
 ```
 
-The suite contains 41 checks. Eleven UART checks cover manual/framed dispatch with
+The suite contains 45 checks. Three reversetext checks exercise actual command
+dispatch with diagnostics disabled/enabled, exact output, maximum sizing, invalid
+arguments, 100 repeated calls and rejection of unsupported tagged requests. A
+debug-UART Python check covers corpus identity/order and Windows line endings,
+echo-only rejection, missing/corrupted reply prefixes after intact command echo
+for all 320 payloads, echo/newline phase boundaries, disabled device echo, strict
+line-prompt recognition, diagnostics inserted at every payload boundary, incremental
+ANSI handling, block isolation, timeouts, receive limits, partial transfers,
+capture evidence, verdicts and real PySerial/PTY I/O when installed. Eleven UART checks cover manual/framed dispatch with
 diagnostics enabled/disabled, the actual echo engine over Linux PTYs, two-port
 switching, raw binary/fragmented I/O, same-port idempotence, invalid requests
 preserving a session, baud restart, startup/TX timeouts, concurrent control,

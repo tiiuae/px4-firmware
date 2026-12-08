@@ -47,6 +47,131 @@ hardware and Windows/TestStand qualification remain separate. The existing EVK
 production-test upload recipe. Confirm the EVK bootloader/upload workflow before
 flashing. This port preserves existing bootloader metadata and binaries.
 
+## Debug UART functional test
+
+Build/upload firmware containing `prodtest reversetext <payload>` before using
+the separate `debug_uart_test.py`. The command reverses 1..128 ASCII letters/digits
+on its current shell; for example `prodtest reversetext ABC123` prints `321CBA`.
+There is no background worker and no UART start/stop, console suppression or
+MAVLink station configuration involved. Both firmware board profiles include it.
+
+On the EVK, use J53 MCU-Link's secondary VCOM (confirmed as `/dev/ttyACM1` on
+the user's host), keeping JP2/JP3 open and JP7 open. Device numbers can change.
+Close any terminal on that port. Run from this directory using the existing
+locked Python environment (`uv sync --locked` to prepare it):
+
+```sh
+uv run python debug_uart_test.py --port /dev/ttyACM1
+```
+
+Or run `.venv/bin/python debug_uart_test.py --port /dev/ttyACM1`. Windows COM
+names are accepted; Windows and board qualification of this new test remain
+outstanding. Standard-library host fixtures do not need PySerial, but a real
+serial run does (already included in this project's dependencies).
+
+Defaults are 115200 baud, 8N1 with flow control disabled, all 320 blocks, a
+three-second deadline per command write/response/prompt exchange, and a 65,536-byte
+raw receive allowance per exchange. Synchronization has its own bounded waits;
+the reported total duration can exceed three seconds. Options include `--baud`,
+`--blocks 1..320` (the same fixed prefix), `--timeout` and `--max-receive-bytes`.
+
+Step 3 of the test plan uses a **fixed payload set** in
+[`debug_uart_payloads.txt`](debug_uart_payloads.txt), corpus version 1. Its
+canonical LF SHA-256 is
+`8eed82811456b51c1e9fb3faff5a04d7f238f1a93943e3b074f6d790487fc2c4`.
+All 320 unique payloads are 64 characters, cover all ASCII letters/digits across
+the set, and are always transmitted in file order. No runtime randomization or
+candidate skipping occurs. Windows CRLF line endings produce the same transmitted
+payloads and canonical hash. Changed content/order is rejected. Each expected
+reversal is also validated not to be a subsequence of its echoed command.
+The default test sends and recovers 20,480 payload characters in each direction;
+command/prompt overhead is additional.
+
+The script captures pending startup output, requests a prompt with an empty
+line, then issues one reversetext command at a time. It does not require the
+console to remain quiet. On reception it preserves original bytes and filters
+recognized ANSI controls across serial-read boundaries. Matcher version 2 first
+consumes the complete command echo and its terminating LF, tolerating diagnostic
+insertions in that echo. Only then does a separate response matcher require every
+expected reversed character in order, allowing additional text anywhere in the
+response. Command echo cannot supply any of the response characters.
+
+This requires **device-side shell echo enabled**, as on the checked EVK image;
+this is different from host-terminal local echo. Disabling device echo causes a
+command_echo-phase timeout. The script itself does not generate local echo.
+After the response, a contiguous `saluki>` prompt must begin a new line, optionally
+preceded by spaces/tabs. ANSI sequences may occur between prompt characters and
+are filtered, but ordinary inserted log text inside the prompt does not count as
+a prompt. An interrupted/unrecognizable prompt fails rather than borrowing
+letters from later diagnostics. Prompt characters may span serial reads.
+Match state is not shared across blocks. Timeout, receive-limit, malformed-control
+and serial errors fail the run without retry. A partial failed command may need completing
+with Enter when reconnecting; there is no background service to stop.
+
+**This is an insertion-tolerant console functional test.** Normal firmware logs,
+stderr and system diagnostics remain enabled. Additional characters can mask
+some missing or corrupted response characters, so PASS is not a claim of exact
+binary integrity or zero physical transmission errors. The test only requires
+that each expected response is recoverable. Command echo alone cannot pass the
+fixed corpus and is now consumed in its own phase, never credited to the response.
+Reported nonmatching bytes include normal command echo/prompts/logs and are not errors.
+The existing `uart_echo.py` binary test is unchanged.
+
+JSONL logging is disabled by default; normal runs create no capture file, including
+on failure. Enable it for issue analysis with an explicit new filename:
+
+```sh
+uv run python debug_uart_test.py --port /dev/ttyACM1 --log debug-uart-investigation.jsonl
+```
+
+Existing files are never overwritten. When enabled, the log records the corpus version/hash, settings, per-block
+payload/expected response, transmitted bytes, original received bytes as hex
+with an ASCII rendering, matched position on failure, and final verdict. Capture
+events are flushed as written. The begin event records matcher version 2;
+exchange_complete events record echo/response/prompt match counts. Failure
+events identify the current phase and command-echo progress separately from
+response progress. Older captures without matcher_version used version 1,
+which could incorrectly borrow a response prefix from command echo.
+PASS exits 0; operational/dependency failure exits
+1, invalid arguments exit 2, and interruption exits 130. Console settings and
+firmware logging configuration are not changed by the command.
+
+```sh
+# From the repository root; no hardware needed:
+python3 -m unittest production_test.test_debug_uart
+```
+
+To generate real console diagnostics during this test, run the shell lifecycle
+stress script in another terminal. From the repository root:
+
+```sh
+production_test/.venv/bin/python production_test/mavlink_shell_churn.py udpin:192.168.202.254:14540
+```
+
+Then run `debug_uart_test.py` in the first terminal. The stress script defaults
+to 30 seconds; use `--duration 60` for a longer window. Close other MAVLink shell
+clients using that endpoint first. This script uses the network connection;
+it does not open the debug UART. It reuses one MAVLink transport, sends the same
+shell-start newline and release messages as `Tools/mavlink_shell.py`, waits for
+each shell's prompt and immediately requests release and the next start. There
+is no added delay between cycles. Each cycle should produce the device's
+`Starting mavlink shell` and `Stopping mavlink shell` debug messages.
+
+Startup waits are bounded by `--timeout` (default three seconds). The last cycle
+may finish after the requested duration. Ctrl-C or a failed startup attempts
+release before closing the transport. Release has no MAVLink acknowledgement,
+so the summary counts prompt-confirmed starts and sent release requests; inspect
+the debug UART capture to verify device messages and their positions. A new
+`mavlink-shell-churn-<UTC timestamp>.jsonl` records settings, lifecycle requests,
+received shell bytes, completed cycles and errors; `--log` selects a new path.
+Frequent cycles increase the chance of interrupting a reversed response, but
+do not guarantee it. This is a diagnostic stress tool, not a production test
+verdict. No firmware changes are required.
+
+```sh
+python3 -m unittest production_test.test_mavlink_shell_churn
+```
+
 ## UART echo verification
 
 Firmware commands are `prodtest uart start LPUART1`, `prodtest uart stop`,
@@ -68,6 +193,24 @@ from the repository root with that environment's Python, e.g.
 `production_test/.venv/bin/python` on Linux. On the Ubuntu host, a terminal must
 release the UART data port before the script opens it. Windows COM endpoints
 are also accepted, but Windows/hardware qualification remains outstanding.
+
+For test automation, use three separate steps. Run this complete sequence from
+`production_test/` with the MAVLink control connection configured in `station.json`:
+
+```sh
+uv run python uut_command.py --command "prodtest uart start LPUART1"
+uv run python uart_echo.py --port /dev/ttyACM0
+uv run python uut_command.py --command "prodtest uart stop"
+```
+
+Start enables the device echo service: every byte received on LPUART1 RX is sent
+back unchanged through LPUART1 TX. The host verification step sends binary blocks
+and compares the returned bytes exactly. Without `--station`, `uart_echo.py`
+leaves the echo service running; the final command stops it. The automation must
+check startup success before verification and execute stop as a cleanup step even
+if startup confirmation or verification fails. Fail the sequence if any step
+fails, including cleanup. The commands above show the step order; a shell paste
+alone does not implement that conditional execution or cleanup policy.
 
 For a manual first test, start echo from the debug console or existing
 USB/Ethernet MAVLink shell:

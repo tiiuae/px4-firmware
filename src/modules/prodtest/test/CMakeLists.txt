@@ -102,7 +102,11 @@ add_test(NAME protocol_diag_no_coloration COMMAND status_diagnostics_no_colorati
 
 foreach(cli_target status_test status_diagnostics_test status_diagnostics_no_coloration_test)
 	add_test(NAME uart_dispatch_${cli_target} COMMAND ${cli_target} uart)
+	add_test(NAME reversetext_${cli_target} COMMAND ${cli_target} reversetext)
 endforeach()
+
+add_test(NAME debug_uart_host COMMAND ${Python3_EXECUTABLE} -m unittest production_test.test_debug_uart)
+set_tests_properties(debug_uart_host PROPERTIES WORKING_DIRECTORY "${PX4_SOURCE_DIR}" TIMEOUT 20)
 
 add_executable(uart_test uart_test.cpp ../uart.cpp)
 set_source_files_properties(../uart.cpp ../uart_ports.cpp ../uart_nuttx.cpp

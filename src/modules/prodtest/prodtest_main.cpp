@@ -84,6 +84,7 @@ controls PWM and runs raw binary UART echo on reviewed board ports.
 		 "All board PWM outputs: <0..%u> microseconds, or off to restore pre-test state", prodtest::PwmMaxPulseUs);
 	PRINT_MODULE_USAGE_COMMAND_DESCR("pwm", pwm_description);
 	PRINT_MODULE_USAGE_COMMAND_DESCR("uart", "start <LPUARTn> [--baud <rate>], stop, status or list");
+	PRINT_MODULE_USAGE_COMMAND_DESCR("reversetext", "Reverse one payload of 1..128 ASCII letters/digits on this shell");
 	PX4_INFO_RAW("  ver --request-id <hhhh> --timeout-ms <1..4294967295> [--diag]: tagged JSON result\n");
 }
 
@@ -275,6 +276,51 @@ bool read_guid(char (&guid)[PX4_GUID_FORMAT_SIZE])
 }
 
 /**
+ * Reverse a bounded ASCII payload on the calling shell without taking over a UART.
+ *
+ * Stateless helper for debug-console communication tests on either board. Valid
+ * input produces only the reversed payload and a newline; no task, UART setting,
+ * console reader or logging configuration is changed. Uses direct stdio so the
+ * response is not truncated by PX4's short raw-log buffer. result_mutex serializes
+ * this response with other prodtest output, but does not suppress unrelated logs.
+ *
+ * @param argc Complete manual command argument count; must be exactly three.
+ * @param argv Command arguments including prodtest, reversetext and the payload.
+ *             The payload is read only; whitespace/metacharacters are rejected.
+ * @return Zero after writing/flushing the complete response, otherwise one for
+ *         invalid input, output-lock failure or a write/flush error.
+ */
+int reverse_text_command(int argc, char *argv[])
+{
+	constexpr size_t MaxPayload = 128;
+	const size_t length = argc == 3 ? strnlen(argv[2], MaxPayload + 1) : 0;
+	bool valid = length > 0 && length <= MaxPayload;
+
+	for (size_t i = 0; valid && i < length; ++i) {
+		const char c = argv[2][i];
+		valid = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+	}
+
+	if (!valid) {
+		PX4_INFO_RAW("prodtest reversetext: expected one payload of 1..128 ASCII letters/digits\n");
+		return 1;
+	}
+
+	char response[MaxPayload + 2] {};
+
+	for (size_t i = 0; i < length; ++i) { response[i] = argv[2][length - i - 1]; }
+
+	response[length] = '\n';
+
+	if (pthread_mutex_lock(&result_mutex) != 0) { return 1; }
+
+	const bool written = fwrite(response, 1, length + 1, stdout) == length + 1;
+	const bool flushed = fflush(stdout) == 0;
+	pthread_mutex_unlock(&result_mutex);
+	return written && flushed ? 0 : 1;
+}
+
+/**
  * Parse common framing metadata and dispatch a supported production operation.
  *
  * Compacts argv in place to remove request metadata before operation dispatch.
@@ -420,7 +466,7 @@ int protocol_command(int argc, char *argv[])
 } // namespace
 
 /**
- * Dispatch manual status/ver/PWM/UART commands or tagged production requests.
+ * Dispatch manual commands (including reversetext) or tagged production requests.
  *
  * Framing metadata is detected before manual PWM/UART dispatch. Status retains
  * its legacy handling; manual/framed controls share each subsystem's handler.
@@ -442,6 +488,10 @@ int prodtest_main(int argc, char *argv[])
 
 	if (argc > 1 && strcmp(argv[1], "pwm") == 0) {
 		return prodtest::pwm_command(argc, argv);
+	}
+
+	if (argc > 1 && strcmp(argv[1], "reversetext") == 0) {
+		return reverse_text_command(argc, argv);
 	}
 
 	if (argc > 1 && strcmp(argv[1], "uart") == 0) {
