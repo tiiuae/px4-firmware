@@ -42,6 +42,8 @@ target_sources(modules__prodtest PRIVATE pwm.cpp pwm_imxrt.cpp "${pwm_default_he
 target_sources(modules__prodtest PRIVATE uart.cpp uart_ports.cpp uart_nuttx.cpp)
 if("${PX4_BOARD}" STREQUAL "ssrc_imxrt1180-evk")
 	target_compile_definitions(modules__prodtest PRIVATE PRODTEST_UART_EVK)
+	target_compile_definitions(modules__prodtest PRIVATE PRODTEST_CAN_EVK)
+	target_sources(modules__prodtest PRIVATE can.cpp can_nuttx.cpp)
 endif()
 target_include_directories(modules__prodtest PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 

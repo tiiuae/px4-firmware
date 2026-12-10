@@ -1,5 +1,115 @@
 # Production test command runners
 
+## EVK CAN echo development (ICP DAS I-7565M-FD)
+
+Build/upload `ssrc_imxrt1180-evk_prodtest` with CAN support, then run
+`prodtest can start` from the UUT shell. The fixed configuration is Classical CAN at 1 Mbit/s,
+standard IDs, 80% sample point. Echo stays active until `prodtest can stop`,
+reboot or an I/O failure. Stop closes the echo sockets but leaves activated
+controllers running at this fixed bitrate until reboot. They can still ACK
+traffic; already queued responses may finish. Later starts reuse the interfaces
+without reinitializing the original NuttX driver. There is no S-pin control.
+
+Use **two separate buses**, with both pairs connected throughout development:
+
+| Adapter terminal | EVK connection |
+| --- | --- |
+| CAN1 CAN_H (pin 4) | J34 pin 1, CAN1_H |
+| CAN1 CAN_L (pin 2) | J34 pin 3, CAN1_L |
+| CAN1 CAN_GND (pin 1) | J34 pin 2, GND |
+| CAN2 CAN_H (pin 8) | J35 pin 1, CAN3_H |
+| CAN2 CAN_L (pin 6) | J35 pin 3, CAN3_L |
+| CAN2 CAN_GND (pin 5) | J35 pin 2, GND |
+
+J34/J35 headers are not populated by default. Keep the EVK's factory R1344
+fitted. AON18 is reserved for CAN3_TX; no external IMU DRDY output may drive
+J47 pin 3. The board configuration removes the ICM20649 DRDY assignment.
+
+The C4 EVK schematic shows 62 + 62 ohm termination on each CAN bus (R650/R651
+and R659/R660). Use the adapter's 120 ohm termination on each corresponding
+channel (DIP 1 and 2 ON); check actual board population. Do not join the two
+buses or add another termination resistor across either existing termination.
+
+The development tool uses Python's standard-library `ctypes` and the vendor
+Linux SDK copied to `production_test/CAN-sdk/CANFD_v0.1.2/CANFD/`. It does not need SocketCAN,
+python-can, a fixture, or a MAVLink connection. It loads the matching library
+for x86/x86-64/ARM/ARM64; `--library` overrides its path. Run on the **Ubuntu
+host with USB access**, not an execution container without the HID device.
+The supplied SDK instructions require root access to `/dev/hidrawN`.
+
+From the repository root, using the host's Python (or the existing project
+environment's interpreter):
+
+```sh
+sudo python3 -m production_test.can_echo --list
+sudo python3 -m production_test.can_echo --bid 0x62CFA9CB
+```
+
+`--bid` is optional when exactly one matching adapter is found. BID follows the
+SDK's reported identity, normally the USB serial interpreted as hexadecimal;
+verify it with `--list`. Device numbers such as `/dev/hidraw5` are not fixed.
+The bitrate is fixed at 1 Mbit/s. Defaults are 10 rounds of 12 fixed
+patterns per channel (120 frames each), a one-second response deadline per
+exchange, and a final one-second observation window for extra frames. Use
+`--rounds 1` for the shortest run, or `--timeout <seconds>` to change the deadline.
+
+Each round sends a request on **both** adapter channels before collecting their
+responses. Frames have 8-byte payloads: a fresh 4-byte run token, a 2-byte
+sequence and two complementary pattern bytes. Patterns are 00/FF/55/AA and
+walking ones. The host requires response ID 0x601 on adapter CAN1, 0x603 on
+adapter CAN2, and exact payload/length/format matches. Wrong channels, stale,
+duplicate, unexpected, missing or corrupt responses fail the run without retry.
+The firmware supports lengths 0..8, but this initial development corpus uses
+8-byte frames to carry run/sequence identity. This is a functional echo test,
+not a load, timing-margin or analog electrical qualification.
+
+Both adapter channels are configured for this run, including filters and
+disabling scheduled hardware transmissions. Close other adapter applications.
+On success, failure or Ctrl-C, the tool attempts to disable both channels,
+clear their TX queues and exit its dedicated SDK worker process. The supplied
+x86-64 SDK's `CANFD_CloseDevice` cancels detached native threads and frees their
+state without waiting for thread exit; an intermittent segmentation fault was
+observed after a failed test. The tool avoids that close path: after public API
+port shutdown it exits the SDK process directly, letting the OS release all
+threads, descriptors and native memory together. The parent confirms process
+exit before reporting PASS. A native crash or unconfirmed cleanup fails the test.
+Previous adapter settings are
+not restored; identity and firmware are not modified. A cleanup error prevents
+PASS. Exit codes: PASS/list success 0, failure 1, invalid arguments 2,
+interruption 130. No log files are created. SDK calls have vendor-controlled
+blocking behavior; the response timeout does not forcibly preempt a native
+call. A separate 30-second per-operation watchdog terminates an unresponsive
+worker and reports unknown adapter state/cleanup failure; USB reconnection may
+then be required. The UUT service remains active until explicitly stopped.
+
+An SDK event (`kind=1`, ID `0x0EEEEEEE`) is decoded as a bus diagnostic and fails
+the test; its identifier/payload are never compared as an echo. The observed
+status 0x75B and error counter 0x000C0060 indicate ACK error, transmit error
+count 96, receive error count 0, and a warning state. The user confirmed that
+this event resulted from omitting `prodtest can start`; the short paired test
+passed after starting the service. Start the UUT echo before host transmission.
+
+```sh
+python3 -m unittest production_test.test_can_echo
+```
+
+This tool is for the ICP adapter during development. Windows 11/PXI-8512 and
+fixture switching remain a separate production integration; frame verification
+is separated from the vendor binding for that purpose. The user has confirmed
+120 exact echo responses on each EVK port using the revised host tool with the
+previous patched-driver firmware. The current firmware uses the unchanged NuttX
+driver with board preparation and persistent interfaces; it needs a fresh EVK
+build and hardware verification. Prior passes do not validate this refactor.
+
+After uploading, start echo and run the paired host test. Stop echo, wait for any
+queued transmission to finish, and confirm the host fails for missing echo
+responses (an ACK error is no longer expected once the UUT controllers are up).
+Start echo again and require another paired PASS without reboot. Repeat the
+stop/start cycle, then reboot and repeat the first-start test. Hardware
+activation failures require reboot; retained driver bus errors may also require
+reboot. Always require the exact returned payload: a CAN acknowledgement alone
+is insufficient evidence of an active echo service.
+
 ## Firmware targets and board ownership
 
 Production-test development uses `ssrc_imxrt1180-evk_prodtest` on the evaluation

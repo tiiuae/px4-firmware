@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(prodtest_stage1_tests CXX)
+project(prodtest_stage1_tests C CXX)
 set(CMAKE_CXX_STANDARD 14)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 enable_testing()
@@ -105,6 +105,15 @@ foreach(cli_target status_test status_diagnostics_test status_diagnostics_no_col
 	add_test(NAME reversetext_${cli_target} COMMAND ${cli_target} reversetext)
 endforeach()
 
+add_executable(can_dispatch_test status_test.cpp ../pwm.cpp)
+add_dependencies(can_dispatch_test prodtest_pwm_defaults)
+target_include_directories(can_dispatch_test PRIVATE stubs "${CMAKE_CURRENT_BINARY_DIR}"
+	"${PX4_SOURCE_DIR}/platforms/common/include")
+target_compile_definitions(can_dispatch_test PRIVATE PRODTEST_CAN_EVK)
+target_compile_options(can_dispatch_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+target_link_libraries(can_dispatch_test PRIVATE Threads::Threads)
+add_test(NAME can_dispatch COMMAND can_dispatch_test can)
+
 add_test(NAME debug_uart_host COMMAND ${Python3_EXECUTABLE} -m unittest production_test.test_debug_uart)
 set_tests_properties(debug_uart_host PROPERTIES WORKING_DIRECTORY "${PX4_SOURCE_DIR}" TIMEOUT 20)
 
@@ -125,6 +134,37 @@ set_tests_properties(uart_service uart_restore_failure uart_close_failure uart_f
 
 add_test(NAME uart_host COMMAND ${Python3_EXECUTABLE} -m unittest production_test.test_uart_echo)
 set_tests_properties(uart_host PROPERTIES WORKING_DIRECTORY "${PX4_SOURCE_DIR}" TIMEOUT 20)
+
+add_executable(can_test can_test.cpp ../can.cpp)
+set_source_files_properties(../can.cpp ../can_nuttx.cpp PROPERTIES COMPILE_OPTIONS "-nostdinc++")
+target_include_directories(can_test PRIVATE stubs)
+target_link_libraries(can_test PRIVATE Threads::Threads)
+target_compile_options(can_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME can_service COMMAND can_test)
+add_test(NAME can_cleanup_failure COMMAND can_test cleanup)
+set_tests_properties(can_service can_cleanup_failure PROPERTIES TIMEOUT 15)
+add_test(NAME can_host COMMAND ${Python3_EXECUTABLE} -m unittest production_test.test_can_echo)
+set_tests_properties(can_host PROPERTIES WORKING_DIRECTORY "${PX4_SOURCE_DIR}" TIMEOUT 20)
+
+# Native API fixture catches ABI/process/cleanup failures without USB hardware.
+add_library(icp_sdk_fixture SHARED icp_sdk_fixture.cpp)
+target_compile_options(icp_sdk_fixture PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)
+add_test(NAME can_native_host COMMAND ${CMAKE_COMMAND} -E env
+	"ICP_SDK_FIXTURE=$<TARGET_FILE:icp_sdk_fixture>"
+	${Python3_EXECUTABLE} -m unittest production_test.test_can_native)
+set_tests_properties(can_native_host PROPERTIES WORKING_DIRECTORY "${PX4_SOURCE_DIR}" TIMEOUT 60)
+
+add_executable(can_nuttx_test can_nuttx_test.cpp ../can_nuttx.cpp)
+target_include_directories(can_nuttx_test PRIVATE can_stubs stubs
+	"${PX4_SOURCE_DIR}/boards/ssrc/imxrt1180-evk/src")
+target_compile_options(can_nuttx_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+foreach(call kill socket close fcntl ioctl setsockopt bind recv send)
+	target_link_options(can_nuttx_test PRIVATE "-Wl,--wrap=${call}")
+endforeach()
+add_test(NAME can_nuttx_adapter COMMAND can_nuttx_test)
+foreach(failure busy partial activation hardware timing close)
+	add_test(NAME can_nuttx_${failure} COMMAND can_nuttx_test ${failure})
+endforeach()
 
 add_executable(uart_nuttx_test uart_nuttx_test.cpp ../uart_nuttx.cpp)
 target_include_directories(uart_nuttx_test PRIVATE stubs)
@@ -169,6 +209,22 @@ foreach(channels 4 12)
 	endforeach()
 endforeach()
 add_test(NAME pwm_defaults COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/pwm_defaults_test.py")
+
+# Exercise EVK startup and GPIO descriptor compatibility against real RT118x
+# register/pin definitions. MMIO and original driver registration are fixtures.
+configure_file("${PX4_SOURCE_DIR}/boards/ssrc/imxrt1180-evk/nuttx-config/include/board.h"
+	"${CMAKE_CURRENT_BINARY_DIR}/can_arch/arch/board/board.h" COPYONLY)
+add_executable(can_board_test can_board_test.cpp
+	"${PX4_SOURCE_DIR}/boards/ssrc/imxrt1180-evk/src/can.c")
+target_include_directories(can_board_test PRIVATE board_can_stubs
+	"${CMAKE_CURRENT_BINARY_DIR}/can_arch" "${CMAKE_CURRENT_BINARY_DIR}/pwm_arch"
+	"${PX4_SOURCE_DIR}/boards/ssrc/imxrt1180-evk/src"
+	"${PX4_SOURCE_DIR}/platforms/nuttx/NuttX/nuttx/arch/arm/src/imxrt")
+target_compile_options(can_board_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+target_link_options(can_board_test PRIVATE "-Wl,--wrap=imxrt_config_gpio")
+foreach(scenario normal gate disable reset freeze registration)
+	add_test(NAME can_board_${scenario} COMMAND can_board_test ${scenario})
+endforeach()
 
 foreach(board salukini imxrt1180-evk)
 	add_test(NAME configuration_board_${board}

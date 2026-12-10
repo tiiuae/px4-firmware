@@ -1,0 +1,11 @@
+v 0.1.2 2026.2.11 by Golden
+  Support ARM64 lib
+
+v 0.1.1 2025.5.6 by Winson
+  Support XV-CAN200FD
+  Support ARM lib
+
+v 0.1.0 2025.3.3 by Winson
+  Created.
+  Support I7565M-FD
+  Support x86, x64 lib

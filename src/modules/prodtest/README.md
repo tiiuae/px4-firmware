@@ -1,4 +1,4 @@
-# Production-test identity, PWM, UART echo and sensor summary
+# Production-test identity, PWM, UART/CAN echo and sensor summary
 
 ## Debug-console text reversal
 
@@ -697,3 +697,94 @@ script additionally checks the firmware success line; it makes no acceptance
 decision about the returned GUID. Each call opens and closes one connection.
 No automatic retry is added. Stop for user verification before proceeding to
 the next implementation stage.
+## EVK CAN echo development
+
+This implementation is **EVK only**, for CAN1 and CAN3. CAN2, final Salukini
+CAN ports, CAN FD and transceiver S-pin control are outside this first version.
+The EVK's factory S-pin pulldowns select normal operation. The fixed configuration is
+Classical CAN at **1,000,000 bit/s**, standard 11-bit IDs, 80% sample point.
+No automatic bitrate detection is used.
+
+```
+prodtest can start
+prodtest can stop
+```
+
+Start prepares both ports together and reports `READY` only after successful
+initialization of both. It returns to the shell while an independent worker
+continues until stop/reboot or an I/O failure; shell disconnect does not stop it.
+Repeated start preserves the worker and counters. Runtime bitrate changes are
+unavailable. Extra arguments are rejected without changing a running session.
+After stop, a new start opens fresh sockets and reuses the already activated controllers without resetting
+the NuttX driver.
+
+Request ID **0x600** on either port produces a response with the same length and
+payload on **0x601 for CAN1**, **0x603 for CAN3**. Only standard Classical CAN
+data frames of length 0..8 are accepted. Wrong IDs, RTR and extended frames do
+not generate a response. Each port has one pending response; the host should
+keep at most one outstanding request per port. No unsolicited messages are sent.
+Controller-reported errors or receive overruns stop the service with an error.
+
+Stop cooperatively exits the worker and closes both echo sockets. **Activated
+CAN controllers stay up at the fixed bitrate until reboot and may ACK incoming
+frames even with echo stopped.** Responses already queued in the driver may
+finish transmitting after stop; stop does not flush or reset the hardware.
+It prints per-port frame counts plus I/O and cleanup errno. TX counts
+mean socket acceptance, not proof of physical delivery. Cleanup failure blocks
+restart until reboot. A failed hardware activation also requires reboot; bus
+errors/overruns retained by the original driver may require reboot to clear.
+Stop reports a retained I/O failure as nonzero even after
+successful cleanup. Controls have a three-second software wait budget (or an
+earlier tagged deadline); timeouts may leave cleanup pending, so retry stop.
+The worker retains no inherited shell descriptors. Driver calls are not
+preempted; this is not a hard real-time timing guarantee.
+
+Both commands support the tagged result protocol, for example:
+
+```
+prodtest can start --request-id 002a --timeout-ms 3000
+```
+
+Board registration order maps CAN1 to `can0`, CAN3 to `can1`. Only the EVK
+production-test NuttX configuration enables them. CAN clock roots are 80 MHz
+(PLL3 / 6). **NuttX is unchanged.** Board-local `can.c` selects the protocol
+clock, enables the LPCG gates, and prepares both complete ECC RAM regions before
+original-driver registration. Soft reset preserves the selected CTRL1 clock and
+mailbox RAM (IMXRT1180RM 59.3.12/59.3.15). The board header supplies the missing
+clock helper macros. A board-only linker wrapper for `imxrt_config_gpio` restores
+the four CAN pinsets that the original driver stores in 32-bit fields; other
+GPIO calls pass through unchanged. No mailbox, IRQ or frame-transfer driver is
+copied or replaced. The wrapper is linked only when FlexCAN is configured.
+
+The application verifies the board-configured bitrate/sample point rather than
+setting them. First start activates each interface once and checks that hardware
+left freeze/disable; later starts reuse it. Interfaces already up before our
+first activation are rejected. Use a dedicated test image: other applications
+must not change CAN interface state or configuration while this service is used.
+
+The EVK ICM20649 DRDY assignment on AON18 is removed from the board GPIO init
+list; that SPI device has no DRDY pin (polling). Keep factory R1344 fitted for
+CAN3_TX and do not connect an external sensor interrupt to J47 pin 3. Other
+external sensor wiring requirements are independent of this CAN test.
+
+Regression coverage includes real service startup/cleanup/failure behavior,
+payload echo and flag rejection, repeated starts and invalid arguments, independent port
+response IDs, TX stall handling, manual/tagged dispatch, EVK-only source
+selection, and the actual NuttX adapter with injected OS/driver calls. Adapter
+regressions reject any interface-down request or repeated activation and cover
+partial socket acquisition, foreign ownership, mismatched timing, hardware
+activation/check failures and both-socket cleanup. The actual board preparation
+is compiled against real RT118x register/pin headers with MMIO fixtures covering
+complete RAM initialization, 64-bit pin restoration/pass-through, clock/reset/
+freeze failures, registration ordering and readiness checks. These fixtures do
+not execute the original driver or establish hardware timing. The
+Python tests check paired responses, corruption, stale/duplicate/missing frames,
+wrong wiring/flags, vendor discovery/selection, API arguments and cleanup.
+The native shared-library fixture also exercises the actual ctypes/process CLI
+path, decoding the observed ACK event and confirming both-port disable before
+process exit. It makes native CloseDevice terminate abnormally to ensure that
+unsafe SDK cleanup cannot be used; native crashes, configuration/cleanup errors
+and Ctrl-C during a native call cannot yield PASS. The library is built in the
+external CMake test directory and never accesses USB.
+Run the complete suite using the existing CMake/CTest instructions above.
+Passing these Linux fixtures does not qualify target timing or CAN hardware.

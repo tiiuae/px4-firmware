@@ -33,6 +33,9 @@
 
 #include "pwm.hpp"
 #include "uart.hpp"
+#if defined(PRODTEST_CAN_EVK)
+#include "can.hpp"
+#endif
 
 extern "C" __EXPORT int prodtest_main(int argc, char *argv[]);
 
@@ -84,6 +87,9 @@ controls PWM and runs raw binary UART echo on reviewed board ports.
 		 "All board PWM outputs: <0..%u> microseconds, or off to restore pre-test state", prodtest::PwmMaxPulseUs);
 	PRINT_MODULE_USAGE_COMMAND_DESCR("pwm", pwm_description);
 	PRINT_MODULE_USAGE_COMMAND_DESCR("uart", "start <LPUARTn> [--baud <rate>], stop, status or list");
+#if defined(PRODTEST_CAN_EVK)
+	PRINT_MODULE_USAGE_COMMAND_DESCR("can", "start (CAN1+CAN3, Classical CAN 1 Mbit/s), or stop");
+#endif
 	PRINT_MODULE_USAGE_COMMAND_DESCR("reversetext", "Reverse one payload of 1..128 ASCII letters/digits on this shell");
 	PX4_INFO_RAW("  ver --request-id <hhhh> --timeout-ms <1..4294967295> [--diag]: tagged JSON result\n");
 }
@@ -389,7 +395,12 @@ int protocol_command(int argc, char *argv[])
 	const bool identity = strcmp(argv[1], "ver") == 0;
 	const bool pwm = strcmp(argv[1], "pwm") == 0;
 	const bool uart = strcmp(argv[1], "uart") == 0;
-	const bool supported = identity || pwm || uart;
+#if defined(PRODTEST_CAN_EVK)
+	const bool can = strcmp(argv[1], "can") == 0;
+#else
+	const bool can = false;
+#endif
+	const bool supported = identity || pwm || uart || can;
 
 	if (!supported) {
 		return result(id, "UNSUPPORTED_COMMAND", nullptr, "This operation does not support the result protocol.");
@@ -420,6 +431,14 @@ int protocol_command(int argc, char *argv[])
 			      "Deadline expired before GUID read; no operation started." :
 			      "Deadline expired before dispatch; no operation started.");
 	}
+
+#if defined(PRODTEST_CAN_EVK)
+	if (can) {
+		const auto reply = prodtest::can_request(command_argc, argv, deadline);
+		return strcmp(reply.status, "OK") == 0 ? result(id, reply.status, reply.text) :
+		       result(id, reply.status, nullptr, reply.text);
+	}
+#endif
 
 	if (uart) {
 		const auto reply = prodtest::uart_request(command_argc, argv, deadline);
@@ -493,6 +512,17 @@ int prodtest_main(int argc, char *argv[])
 	if (argc > 1 && strcmp(argv[1], "reversetext") == 0) {
 		return reverse_text_command(argc, argv);
 	}
+
+#if defined(PRODTEST_CAN_EVK)
+	if (argc > 1 && strcmp(argv[1], "can") == 0) {
+		const auto reply = prodtest::can_request(argc, argv);
+		pthread_mutex_lock(&result_mutex);
+		fprintf(stdout, "%s\n", reply.text);
+		fflush(stdout);
+		pthread_mutex_unlock(&result_mutex);
+		return strcmp(reply.status, "OK") == 0 ? 0 : 1;
+	}
+#endif
 
 	if (argc > 1 && strcmp(argv[1], "uart") == 0) {
 		const auto reply = prodtest::uart_request(argc, argv);

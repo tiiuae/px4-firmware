@@ -155,6 +155,21 @@ uint64_t hrt_absolute_time()
 	return now;
 }
 #include "../prodtest_main.cpp"
+#if defined(PRODTEST_CAN_EVK)
+static std::vector<std::string> can_arguments;
+static uint64_t can_deadline;
+static const char *can_status = "OK";
+prodtest::CanReply prodtest::can_request(int argc, char *argv[], uint64_t deadline)
+{
+	can_arguments.clear();
+	for (int i = 0; i < argc; ++i) { can_arguments.emplace_back(argv[i]); }
+	can_deadline = deadline;
+	CanReply reply;
+	reply.status = can_status;
+	snprintf(reply.text, sizeof(reply.text), "CAN echo: READY\nCAN mode: Classical\nBitrate: 1000000 bit/s");
+	return reply;
+}
+#endif
 static std::vector<std::string> uart_arguments;
 static uint64_t uart_deadline;
 static uint64_t fixture_uart_duration;
@@ -504,6 +519,23 @@ int main(int argc, char *argv[])
 		assert(guid_calls == 0 && uart_arguments.empty() && pwm_calls == 0);
 		return 0;
 	}
+#if defined(PRODTEST_CAN_EVK)
+	if (argc > 1 && strcmp(argv[1], "can") == 0) {
+		const auto text = invoke({"prodtest", "can", "start"}, 0);
+		assert(text == "CAN echo: READY\nCAN mode: Classical\nBitrate: 1000000 bit/s\n");
+		assert(can_arguments == std::vector<std::string>({"prodtest", "can", "start"}));
+		assert(can_deadline == 0);
+		const auto framed = invoke({"prodtest", "can", "start", "--request-id", "002a", "--timeout-ms", "3000"}, 0);
+		assert(framed.find("\"status\":\"OK\"") != std::string::npos);
+		assert(can_arguments == std::vector<std::string>({"prodtest", "can", "start"}));
+		assert(can_deadline == fixture_now + 3000000);
+		can_status = "OPERATION_FAILED";
+		assert(invoke({"prodtest", "can", "stop"}, 1) == "CAN echo: READY\nCAN mode: Classical\nBitrate: 1000000 bit/s\n");
+		const auto failed = invoke({"prodtest", "can", "stop", "--request-id", "002b", "--timeout-ms", "3000"}, 1);
+		assert(failed.find("\"status\":\"OPERATION_FAILED\"") != std::string::npos);
+		return 0;
+	}
+#endif
 	if (argc > 1 && strcmp(argv[1], "uart") == 0) {
 		const auto text = invoke({"prodtest", "uart", "status"}, 0);
 		assert(text == "UART echo: stopped\nActive port: none\n");
