@@ -6,6 +6,13 @@ enable_testing()
 find_package(Threads REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
+add_executable(eeprom_test eeprom_test.cpp ../eeprom.cpp)
+set_source_files_properties(../eeprom.cpp ../eeprom_mtd.cpp PROPERTIES COMPILE_OPTIONS "-nostdinc++")
+target_include_directories(eeprom_test PRIVATE stubs)
+target_compile_options(eeprom_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+target_link_libraries(eeprom_test PRIVATE Threads::Threads)
+add_test(NAME eeprom_service COMMAND eeprom_test)
+
 set(pwm_default_header "${CMAKE_CURRENT_BINARY_DIR}/pwm_defaults.hpp")
 add_custom_command(OUTPUT "${pwm_default_header}"
 	COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/../generate_pwm_defaults.py"
@@ -16,6 +23,63 @@ add_custom_target(prodtest_pwm_defaults DEPENDS "${pwm_default_header}")
 
 # Each production board config is the source of its shell inheritance policy.
 get_filename_component(PX4_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
+
+# Copy actual headers without adding NuttX's host-incompatible libc headers.
+set(nuttx_include "${PX4_SOURCE_DIR}/platforms/nuttx/NuttX/nuttx/include")
+foreach(header nuttx/mtd/mtd.h nuttx/fs/ioctl.h nuttx/serial/tioctl.h)
+	configure_file("${nuttx_include}/${header}" "${CMAKE_CURRENT_BINARY_DIR}/eeprom_headers/${header}" COPYONLY)
+endforeach()
+foreach(board imxrt1180-evk salukini)
+	if(board STREQUAL "salukini")
+		set(eeprom_sizes native 64)
+		set(eeprom_native_kbit 64)
+		set(eeprom_bus 2)
+	else()
+		set(eeprom_sizes native 32 64)
+		set(eeprom_native_kbit 32)
+		set(eeprom_bus 3)
+	endif()
+	# Normal manifest sources must compile without the module's header directory.
+	set(normal_manifest eeprom_manifest_${board}_normal)
+	add_executable(${normal_manifest} eeprom_manifest_test.cpp
+		"${PX4_SOURCE_DIR}/boards/ssrc/${board}/src/mtd.cpp")
+	target_include_directories(${normal_manifest} PRIVATE eeprom_stubs
+		"${PX4_SOURCE_DIR}/platforms/common/include" "${PX4_SOURCE_DIR}/boards/ssrc/${board}/src")
+	target_compile_options(${normal_manifest} PRIVATE -Wall -Wextra -Werror -UNDEBUG
+		-include "${CMAKE_CURRENT_SOURCE_DIR}/eeprom_stubs/nuttx/config.h")
+	target_compile_definitions(${normal_manifest} PRIVATE TEST_EEPROM_NATIVE_KBIT=${eeprom_native_kbit})
+	add_test(NAME ${normal_manifest} COMMAND ${normal_manifest})
+	foreach(production ON OFF)
+		add_test(NAME eeprom_configuration_${board}_${production}
+			COMMAND ${CMAKE_COMMAND} -S ${CMAKE_CURRENT_SOURCE_DIR}/eeprom_configuration
+			-B ${CMAKE_CURRENT_BINARY_DIR}/eeprom_configuration_${board}_${production}
+			-DBOARD=${board} -DPRODTEST=${production})
+	endforeach()
+	foreach(size IN LISTS eeprom_sizes)
+		foreach(profile prodtest default)
+			set(target eeprom_board_${board}_${size}_${profile})
+			add_executable(${target} eeprom_board_test.cpp
+				"${PX4_SOURCE_DIR}/boards/ssrc/${board}/src/mtd.cpp" ../eeprom_mtd.cpp)
+			target_include_directories(${target} PRIVATE eeprom_stubs
+				"${CMAKE_CURRENT_BINARY_DIR}/eeprom_headers" "${PX4_SOURCE_DIR}/platforms/common/include"
+				"${PX4_SOURCE_DIR}/boards/ssrc/${board}/src" "${CMAKE_CURRENT_SOURCE_DIR}/..")
+			target_compile_options(${target} PRIVATE -Wall -Wextra -Werror -UNDEBUG
+				-include "${CMAKE_CURRENT_SOURCE_DIR}/eeprom_stubs/nuttx/config.h")
+			target_compile_definitions(${target} PRIVATE TEST_EEPROM_NATIVE_KBIT=${eeprom_native_kbit}
+				TEST_EEPROM_BUS=${eeprom_bus})
+			if(size STREQUAL "native")
+				target_compile_definitions(${target} PRIVATE TEST_EEPROM_NATIVE=1)
+			else()
+				target_compile_definitions(${target} PRIVATE CONFIG_AT24XX_SIZE=${size})
+			endif()
+			if(profile STREQUAL "prodtest")
+				target_compile_definitions(${target} PRIVATE CONFIG_MODULES_PRODTEST=1)
+			endif()
+			add_test(NAME ${target} COMMAND ${target})
+		endforeach()
+	endforeach()
+endforeach()
+
 foreach(board salukini imxrt1180-evk)
 	set(prodtest_defconfig "${PX4_SOURCE_DIR}/boards/ssrc/${board}/nuttx-config/prodtest/defconfig")
 	set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${prodtest_defconfig}")
@@ -113,6 +177,15 @@ target_compile_definitions(can_dispatch_test PRIVATE PRODTEST_CAN_EVK)
 target_compile_options(can_dispatch_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 target_link_libraries(can_dispatch_test PRIVATE Threads::Threads)
 add_test(NAME can_dispatch COMMAND can_dispatch_test can)
+
+add_executable(eeprom_dispatch_test status_test.cpp ../pwm.cpp)
+add_dependencies(eeprom_dispatch_test prodtest_pwm_defaults)
+target_include_directories(eeprom_dispatch_test PRIVATE stubs "${CMAKE_CURRENT_BINARY_DIR}"
+	"${PX4_SOURCE_DIR}/platforms/common/include")
+target_compile_definitions(eeprom_dispatch_test PRIVATE PRODTEST_EEPROM)
+target_compile_options(eeprom_dispatch_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+target_link_libraries(eeprom_dispatch_test PRIVATE Threads::Threads)
+add_test(NAME eeprom_dispatch COMMAND eeprom_dispatch_test eeprom)
 
 add_test(NAME debug_uart_host COMMAND ${Python3_EXECUTABLE} -m unittest production_test.test_debug_uart)
 set_tests_properties(debug_uart_host PROPERTIES WORKING_DIRECTORY "${PX4_SOURCE_DIR}" TIMEOUT 20)

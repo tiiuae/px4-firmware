@@ -6,6 +6,8 @@ set(PX4_BOARD "ssrc_salukini" CACHE STRING "Product used to exercise the real mo
 
 get_filename_component(PX4_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." ABSOLUTE)
 set(PRODTEST_DIR "${PX4_SOURCE_DIR}/src/modules/prodtest")
+string(REGEX REPLACE "^ssrc_" "" board_model "${PX4_BOARD}")
+set(PX4_BOARD_DIR "${PX4_SOURCE_DIR}/boards/ssrc/${board_model}")
 
 # Use the option actually declared by the module, so reintroducing the
 # reserved MODULES_ prefix reproduces the production configuration failure.
@@ -65,6 +67,17 @@ list(FIND module_definitions "PRODTEST_UART_EVK" uart_evk)
 list(FIND module_sources "can.cpp" can_source)
 list(FIND module_sources "can_nuttx.cpp" can_adapter)
 list(FIND module_definitions "PRODTEST_CAN_EVK" can_evk)
+list(FIND module_sources "eeprom.cpp" eeprom_source)
+list(FIND module_sources "eeprom_mtd.cpp" eeprom_adapter)
+list(FIND module_definitions "PRODTEST_EEPROM" eeprom_enabled)
+if(eeprom_source LESS 0 OR eeprom_adapter LESS 0 OR eeprom_enabled LESS 0)
+	message(FATAL_ERROR "Both boards require the shared EEPROM test and adapter")
+endif()
+get_target_property(module_include_directories modules__prodtest INCLUDE_DIRECTORIES)
+list(FIND module_include_directories "${PX4_BOARD_DIR}/src" eeprom_layout_include)
+if(eeprom_layout_include LESS 0)
+	message(FATAL_ERROR "EEPROM adapter must use the selected board's layout")
+endif()
 if(PX4_BOARD STREQUAL "ssrc_imxrt1180-evk")
 	if(can_source LESS 0 OR can_adapter LESS 0 OR can_evk LESS 0)
 		message(FATAL_ERROR "EVK CAN service missing")

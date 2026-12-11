@@ -1,4 +1,157 @@
-# Production-test identity, PWM, UART/CAN echo and sensor summary
+# Production-test identity, PWM, UART/CAN echo, EEPROM and sensor summary
+
+## EEPROM writability test (EVK and Salukini production images)
+
+```text
+prodtest eeprom
+prodtest eeprom --request-id 002d --timeout-ms 1000
+```
+
+Successful manual output makes both readback comparisons explicit:
+
+```text
+EEPROM: OK page=0x0fe0 bytes=30
+pattern_readback: compared=30 mismatches=0
+restore_readback: compared=30 mismatches=0
+```
+
+The compared counts come from the completed byte comparisons. This summary is
+emitted only after both readbacks match, restoration succeeds and the deadline
+check passes. Errors and timeouts retain their failure status and do not emit
+these success counters. Tagged commands carry the same text in the JSON `output`
+field, with newlines escaped, so each response remains a single result frame.
+
+The command backs up the configured test page's logical data bytes, writes their
+bitwise inverse, reads and compares every byte, then restores and verifies the
+original contents. On the EVK this is 30 data bytes in the last physical page;
+the existing PX4 driver supplies two CRC bytes in each 32-byte physical page.
+A successful I2C write alone never
+passes the test: a protected device may acknowledge without changing storage.
+This verifies writability, not power-off retention or full-array coverage. It
+does not drive WP or prove its electrical connection. EVK 24LC32A protection
+covers the array; product 24LC64F protection covers only the upper quarter.
+
+Each board's `src/eeprom_layout.h` supplies hardware geometry to its manifest,
+PX4 EEPROM driver and test adapter. The shared application header
+`src/modules/prodtest/eeprom_test_config.h` defines the test partition path and
+reserved-page count. Production manifests and the test adapter consume that
+header; normal manifests neither include it nor need its include directory.
+Each board's `mtd.cpp` calculates parameter capacity for the selected profile:
+total pages minus test pages for production, all pages for normal firmware.
+The original parameter path remains defined in `mtd.cpp`. Capacity in bytes divided by physical page
+size determines the page count; payload size is page size minus the configured
+driver CRC overhead. The shared test receives the validated payload byte count
+and physical offset from the adapter. Its 128-byte stack-buffer limit is a
+software bound, not a chip-size assumption; invalid or oversized descriptors are
+rejected before data I/O. The EVK is configured for its confirmed **32 kbit
+24LC32A**, with **127 parameter pages plus one test page** in production firmware
+and **all 128 pages for parameters** in normal firmware. Salukini is configured
+for its specified **64 kbit 24LC64F**, with **255 parameter pages plus one test
+page** in production and **all 256 pages for parameters** in normal firmware.
+Its test result identifies physical page `0x1FE0` with the same 30-byte payload.
+Driver-reported geometry is based on configuration and cannot detect
+address aliasing caused by a wrong chip size. Do not configure this EVK as 64 kbit.
+
+| Board / device capacity | Production parameters | Production test | Normal firmware parameters |
+| --- | --- | --- | --- |
+| Salukini / 64 kbit | First 255 pages (7650 data bytes) | Last page, physical `0x1FE0` | All 256 pages (7680 data bytes) |
+| EVK / 32 kbit | First 127 pages (3810 data bytes) | Last page, physical `0x0FE0` | All 128 pages (3840 data bytes) |
+
+Both boards compile the shared `eeprom.cpp` test engine and `eeprom_mtd.cpp`
+adapter with `PRODTEST_EEPROM`; only layout data is board-specific. The adapter
+was moved out of the EVK board directory to avoid duplicating its validation and
+uncached access code. The original `/fs/mtd_params` literals stay in each board's
+`mtd.cpp`. EVK EEPROM remains on bus 3 at `0x50`. Salukini's manifest now selects
+bus 2 at `0x50`, matching U1102 and the I2C2 nets in schematic sheets 7 and 11.
+
+**Salukini hardware bring-up remains outstanding.** Its inherited board pin-mux
+still selects the EVK LPI2C2 pins AON15/AON16, whereas the product schematic
+routes SDA/SCL to AON22/AON23. Those pins are also assigned to the inherited
+LPSPI2 configuration. Resolving the complete SPI/I2C pin ownership and pin-mux is
+a separate board bring-up step; EEPROM test integration and host compilation do
+not establish usable Salukini hardware routing. No final board is available for
+testing. This change does not alter EVK routing or silently relocate SPI devices.
+
+Only `CONFIG_MODULES_PRODTEST` reserves a page. Normal firmware creates one
+full-size parameter partition at the same starting address, with the same CRC
+format; no erase or partition-table migration is needed to reclaim the page.
+Saved BSON parameters end at their document length; a later save can use the
+extra capacity. Returning a provisioned normal-firmware unit to the smaller
+production layout requires exporting its parameters first: the saved document
+may already extend into the test page. Back up existing units before changing
+layouts, and verify preservation and reclaimed capacity on hardware.
+
+The command finds the named test partition among initialized storage instances;
+its bus/address comes from the board's storage manifest, with no duplicate
+bus/address assumption in the test adapter. The test partition is selected by
+its configured path and parameters by their `MTD_PARAMETERS` role. Parameter
+paths, partition indices and the number of other partitions are not fixed.
+`BIOC_PARTINFO` offsets/counts and logical geometries must agree with the
+manifest-created sequential layout and fit inside the configured device. This
+checks separation from every other partition and obtains the physical address
+without assuming the test area is last. The EVK manifest still deliberately
+reserves its final page; a consistent reordered layout is also supported.
+Missing or duplicate test paths, overlapping partitions, or a test partition
+marked as parameter storage are rejected before data I/O. The adapter accesses
+the dedicated MTD partition directly,
+bypassing FTL/BCH caches, and never opens the parameter path. The test area uses the existing
+`MTD_CALDATA` manifest category solely to avoid extending the shared enum; it
+contains no calibration data, and the test does not require that metadata label.
+Parameter saves remain within their own partition;
+the current EEPROM driver uses stack-local transfer buffers and controller-level
+I2C transfer serialization. Background traffic can still add latency or cause a
+reported timeout. Do not run generic MTD erase/rwtest commands, access the test
+partition from another task, or change storage configuration while testing.
+No autosave setting, parameter storage path, or WP state is changed by the test.
+
+Overlapping EEPROM requests return `BUSY`. Manual requests have a one-second
+budget; tagged requests use their supplied deadline. After any attempted pattern
+write, restoration and an uncached readback are attempted even if the write
+failed or the deadline expired. Cleanup completes before result output, so output
+failure cannot skip cleanup. Driver calls are not preempted; this is not a hard
+deadline guarantee. Power loss or forced task termination can prevent cleanup.
+The original is stored only in RAM, and the test page must contain no operational
+data. There is no boot-time test or additional startup write sequence.
+
+`OK` means both comparisons passed within budget. `EEPROM_CONFIG_FAILED`,
+`EEPROM_READ_FAILED`, `EEPROM_WRITE_FAILED`, and `EEPROM_VERIFY_FAILED` identify
+the failing stage. `EEPROM_RESTORE_FAILED` takes precedence over all test errors
+and timeouts; the page is not confirmed restored. A restored test that overran
+returns `EXEC_TIMEOUT`. All failures return nonzero. Mismatches include the
+physical page address, logical data offset, expected and actual bytes.
+
+The unchanged driver's CRC recovery can rewrite an invalid page during a failed
+read, and driver initialization can attempt a whole-device reset after failing
+to validate the final page. A backup-read failure never passes the test. After a
+restoration failure, recover the page before relying on parameter preservation
+across reboot; an invalid final-page CRC can trigger that startup recovery.
+
+Host regressions exercise the actual test engine with protected writes, partial
+writes, read failures, compare failures, restoration failures, deadline expiry,
+repeated calls and concurrent requests; variable payload lengths and invalid
+descriptors; exact success comparison summaries and their absence on failures;
+manual/tagged CLI output including escaped summary newlines; and the actual board manifest/adapter
+against NuttX's real MTD headers for both capacities and production/normal profiles.
+Adapter cases cover zero/one/multiple parameter partitions, different bus/address
+values, changed parameter paths,
+additional/reordered partitions, alternative test metadata labels, real-offset
+validation, duplicate test names and invalid layouts. The board-neutral
+`PRODTEST_EEPROM` flag enables CLI dispatch on both supported boards. Configuration
+fixtures verify shared-source selection and each board's layout include directory.
+Additional fixtures execute each board's real CMake configuration to check that
+the policy include directory is added only in production builds. Both normal
+manifests are also compiled and run without the prodtest header directory,
+verifying a single full-capacity parameter partition with no test-policy imports.
+Host board fixtures compile each real board manifest with the shared MTD adapter,
+including native capacities and production/normal profiles. They check the
+Salukini bus/address, 255+1 reservation and full 256-page normal layout separately
+from the EVK's 127+1/128-page layout. These are Linux compilations, not ARM builds.
+These fixtures do not prove physical capacity, WP wiring, NuttX timing or board
+behavior. Run the complete standalone CMake/CTest suite described below. Assembly
+acceptance requires normal/prodtest builds, successful writable-page behavior,
+parameter isolation and repeated hardware tests. Power-off retention, deliberately
+blocked writes and parameter preservation across production-to-product firmware
+updates are outside the agreed acceptance scope.
 
 ## Debug-console text reversal
 
@@ -178,7 +331,7 @@ one. Failure responses have `output:null` and a fixed, bounded `message`.
 | --- | --- |
 | `OK` | The requested operation completed within the checked budget. GUID output passed API validation; PWM output describes the applied setting. Hardware acceptance remains with the caller. |
 | `INVALID_COMMAND` | Invalid/missing/duplicate metadata or invalid operation arguments. The requested hardware operation was not started. |
-| `UNSUPPORTED_COMMAND` | Valid metadata on an operation without a framed handler in this build. `ver`, `pwm` and `uart` are supported. |
+| `UNSUPPORTED_COMMAND` | Valid metadata on an operation without a framed handler in this build. `ver`, `pwm`, `uart`, and EVK `can`/`eeprom` are supported. |
 | `BUSY` | Framed operation ownership, PWM resources or UART control is busy. No work was queued. |
 | `OPERATION_FAILED` | A PWM backend or UART lifecycle/I/O operation failed; the message includes error details. |
 | `GUID_READ_FAILED` | The board API returned an invalid count or termination. This is a direct-API failure, with no fabricated child exit code. |

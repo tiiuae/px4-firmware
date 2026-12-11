@@ -7,7 +7,7 @@
 /**
  * @file prodtest_main.cpp
  *
- * Production test helper: identity, sensor summary, PWM and UART echo control.
+ * Production test helper: identity, sensor summary, PWM, UART/CAN and EEPROM.
  */
 
 #if defined(PRODTEST_LEAK_DIAGNOSTICS)
@@ -33,6 +33,9 @@
 
 #include "pwm.hpp"
 #include "uart.hpp"
+#if defined(PRODTEST_EEPROM)
+#include "eeprom.hpp"
+#endif
 #if defined(PRODTEST_CAN_EVK)
 #include "can.hpp"
 #endif
@@ -87,6 +90,9 @@ controls PWM and runs raw binary UART echo on reviewed board ports.
 		 "All board PWM outputs: <0..%u> microseconds, or off to restore pre-test state", prodtest::PwmMaxPulseUs);
 	PRINT_MODULE_USAGE_COMMAND_DESCR("pwm", pwm_description);
 	PRINT_MODULE_USAGE_COMMAND_DESCR("uart", "start <LPUARTn> [--baud <rate>], stop, status or list");
+#if defined(PRODTEST_EEPROM)
+	PRINT_MODULE_USAGE_COMMAND_DESCR("eeprom", "Verify writability of the reserved EEPROM page and restore its contents");
+#endif
 #if defined(PRODTEST_CAN_EVK)
 	PRINT_MODULE_USAGE_COMMAND_DESCR("can", "start (CAN1+CAN3, Classical CAN 1 Mbit/s), or stop");
 #endif
@@ -395,12 +401,17 @@ int protocol_command(int argc, char *argv[])
 	const bool identity = strcmp(argv[1], "ver") == 0;
 	const bool pwm = strcmp(argv[1], "pwm") == 0;
 	const bool uart = strcmp(argv[1], "uart") == 0;
+#if defined(PRODTEST_EEPROM)
+	const bool eeprom = strcmp(argv[1], "eeprom") == 0;
+#else
+	const bool eeprom = false;
+#endif
 #if defined(PRODTEST_CAN_EVK)
 	const bool can = strcmp(argv[1], "can") == 0;
 #else
 	const bool can = false;
 #endif
-	const bool supported = identity || pwm || uart || can;
+	const bool supported = identity || pwm || uart || can || eeprom;
 
 	if (!supported) {
 		return result(id, "UNSUPPORTED_COMMAND", nullptr, "This operation does not support the result protocol.");
@@ -431,6 +442,14 @@ int protocol_command(int argc, char *argv[])
 			      "Deadline expired before GUID read; no operation started." :
 			      "Deadline expired before dispatch; no operation started.");
 	}
+
+#if defined(PRODTEST_EEPROM)
+	if (eeprom) {
+		const auto reply = prodtest::eeprom_request(command_argc, argv, deadline);
+		return strcmp(reply.status, "OK") == 0 ? result(id, reply.status, reply.text) :
+		       result(id, reply.status, nullptr, reply.text);
+	}
+#endif
 
 #if defined(PRODTEST_CAN_EVK)
 	if (can) {
@@ -487,7 +506,7 @@ int protocol_command(int argc, char *argv[])
 /**
  * Dispatch manual commands (including reversetext) or tagged production requests.
  *
- * Framing metadata is detected before manual PWM/UART dispatch. Status retains
+ * Framing metadata is detected before manual hardware dispatch. Status retains
  * its legacy handling; manual/framed controls share each subsystem's handler.
  *
  * @return 0 on command success, otherwise 1.
@@ -508,6 +527,21 @@ int prodtest_main(int argc, char *argv[])
 	if (argc > 1 && strcmp(argv[1], "pwm") == 0) {
 		return prodtest::pwm_command(argc, argv);
 	}
+
+#if defined(PRODTEST_EEPROM)
+	if (argc > 1 && strcmp(argv[1], "eeprom") == 0) {
+		OperationGuard guard;
+
+		if (!guard.acquired) { PX4_INFO_RAW("prodtest eeprom: BUSY\n"); return 1; }
+
+		const auto reply = prodtest::eeprom_request(argc, argv);
+		pthread_mutex_lock(&result_mutex);
+		fprintf(stdout, "%s\n", reply.text);
+		fflush(stdout);
+		pthread_mutex_unlock(&result_mutex);
+		return strcmp(reply.status, "OK") == 0 ? 0 : 1;
+	}
+#endif
 
 	if (argc > 1 && strcmp(argv[1], "reversetext") == 0) {
 		return reverse_text_command(argc, argv);

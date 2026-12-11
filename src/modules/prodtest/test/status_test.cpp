@@ -155,6 +155,29 @@ uint64_t hrt_absolute_time()
 	return now;
 }
 #include "../prodtest_main.cpp"
+#if defined(PRODTEST_EEPROM)
+static unsigned eeprom_calls;
+static uint64_t eeprom_deadline;
+static const char *eeprom_status = "OK";
+static constexpr char EepromSuccess[] =
+	"EEPROM: OK page=0x0fe0 bytes=30\n"
+	"pattern_readback: compared=30 mismatches=0\n"
+	"restore_readback: compared=30 mismatches=0";
+prodtest::EepromReply prodtest::eeprom_request(int argc, char *argv[], uint64_t deadline)
+{
+	assert(argc >= 2 && strcmp(argv[1], "eeprom") == 0);
+	++eeprom_calls;
+	eeprom_deadline = deadline;
+	EepromReply reply;
+	reply.status = argc == 2 ? eeprom_status : "INVALID_COMMAND";
+	if (strcmp(reply.status, "OK") == 0) {
+		snprintf(reply.text, sizeof(reply.text), "%s", EepromSuccess);
+	} else {
+		snprintf(reply.text, sizeof(reply.text), "EEPROM fixture: %s", reply.status);
+	}
+	return reply;
+}
+#endif
 #if defined(PRODTEST_CAN_EVK)
 static std::vector<std::string> can_arguments;
 static uint64_t can_deadline;
@@ -497,6 +520,24 @@ static int protocol_diagnostic_tests()
 
 int main(int argc, char *argv[])
 {
+#if defined(PRODTEST_EEPROM)
+	if (argc > 1 && strcmp(argv[1], "eeprom") == 0) {
+		assert(invoke({"prodtest", "eeprom"}, 0) == std::string(EepromSuccess) + "\n");
+		assert(eeprom_calls == 1 && eeprom_deadline == 0);
+		assert(invoke({"prodtest", "eeprom", "extra"}, 1) == "EEPROM fixture: INVALID_COMMAND\n");
+		const auto framed = invoke({"prodtest", "eeprom", "--request-id", "002a", "--timeout-ms", "1000"}, 0);
+		assert(framed.find("\"status\":\"OK\"") != std::string::npos);
+		assert(framed.find("EEPROM: OK page=0x0fe0 bytes=30\\u000apattern_readback: compared=30 mismatches=0"
+				   "\\u000arestore_readback: compared=30 mismatches=0") != std::string::npos);
+		assert(framed.find('\n') == framed.size() - 1); // One frame; payload newlines are escaped.
+		assert(eeprom_deadline == fixture_now + 1000000);
+		eeprom_status = "EEPROM_RESTORE_FAILED";
+		const auto failure = invoke({"prodtest", "eeprom", "--request-id", "002b", "--timeout-ms", "1000"}, 1);
+		assert(failure.find("\"status\":\"EEPROM_RESTORE_FAILED\"") != std::string::npos);
+		assert(failure.find("pattern_readback:") == std::string::npos);
+		return 0;
+	}
+#endif
 	if (argc > 1 && strcmp(argv[1], "reversetext") == 0) {
 		assert(invoke({"prodtest", "reversetext", "ABC123"}, 0) == "321CBA\n");
 		assert(invoke({"prodtest", "reversetext", "x"}, 0) == "x\n");

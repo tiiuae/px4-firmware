@@ -1,0 +1,21 @@
+cmake_minimum_required(VERSION 3.16)
+project(prodtest_eeprom_board_configuration LANGUAGES CXX)
+get_filename_component(PX4_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." ABSOLUTE)
+set(CONFIG_MODULES_PRODTEST ${PRODTEST})
+
+# Execute the real board CMakeLists without requiring the ARM platform libraries.
+function(px4_add_library name)
+	add_library(${name} OBJECT EXCLUDE_FROM_ALL ${ARGN})
+endfunction()
+add_custom_target(nuttx_context)
+add_subdirectory("${PX4_SOURCE_DIR}/boards/ssrc/${BOARD}/src" board EXCLUDE_FROM_ALL)
+
+get_target_property(board_includes drivers_board INCLUDE_DIRECTORIES)
+list(FIND board_includes "${PX4_SOURCE_DIR}/src/modules/prodtest" policy_include)
+if(PRODTEST)
+	if(policy_include LESS 0)
+		message(FATAL_ERROR "Production manifest needs the prodtest policy include directory")
+	endif()
+elseif(NOT policy_include LESS 0)
+	message(FATAL_ERROR "Normal board target must not depend on prodtest headers")
+endif()
