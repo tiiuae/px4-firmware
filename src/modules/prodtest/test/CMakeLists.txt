@@ -6,6 +6,19 @@ enable_testing()
 find_package(Threads REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
+set_source_files_properties(../sdcard.cpp PROPERTIES COMPILE_OPTIONS "-nostdinc++")
+add_executable(sdcard_test sdcard_test.cpp ../sdcard.cpp)
+target_include_directories(sdcard_test PRIVATE stubs)
+# Linux exposes the same PROC_SUPER_MAGIC constant in linux/magic.h;
+# NuttX's actual sys/statfs.h defines it directly for the firmware.
+target_compile_options(sdcard_test PRIVATE -Wall -Wextra -Werror -UNDEBUG -include linux/magic.h)
+target_link_libraries(sdcard_test PRIVATE Threads::Threads)
+foreach(call stat statfs mount umount open write read fsync close fstat unlink)
+	target_link_options(sdcard_test PRIVATE "-Wl,--wrap=${call}")
+endforeach()
+add_test(NAME sdcard_test COMMAND sdcard_test)
+set_tests_properties(sdcard_test PROPERTIES TIMEOUT 20)
+
 add_executable(eeprom_test eeprom_test.cpp ../eeprom.cpp)
 set_source_files_properties(../eeprom.cpp ../eeprom_mtd.cpp PROPERTIES COMPILE_OPTIONS "-nostdinc++")
 target_include_directories(eeprom_test PRIVATE stubs)
@@ -187,6 +200,22 @@ target_compile_options(eeprom_dispatch_test PRIVATE -Wall -Wextra -Werror -UNDEB
 target_link_libraries(eeprom_dispatch_test PRIVATE Threads::Threads)
 add_test(NAME eeprom_dispatch COMMAND eeprom_dispatch_test eeprom)
 
+foreach(diagnostics ON OFF)
+	set(sdcard_cli sdcard_dispatch_${diagnostics})
+	add_executable(${sdcard_cli} status_test.cpp ../pwm.cpp)
+	add_dependencies(${sdcard_cli} prodtest_pwm_defaults)
+	target_include_directories(${sdcard_cli} PRIVATE stubs "${CMAKE_CURRENT_BINARY_DIR}"
+		"${PX4_SOURCE_DIR}/platforms/common/include")
+	if(diagnostics)
+		target_sources(${sdcard_cli} PRIVATE ../leak_diagnostics.cpp)
+		target_include_directories(${sdcard_cli} PRIVATE diagnostic_stubs)
+		target_compile_definitions(${sdcard_cli} PRIVATE PRODTEST_LEAK_DIAGNOSTICS CONFIG_STACK_COLORATION=1)
+	endif()
+	target_compile_options(${sdcard_cli} PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+	target_link_libraries(${sdcard_cli} PRIVATE Threads::Threads)
+	add_test(NAME ${sdcard_cli} COMMAND ${sdcard_cli} sdcard)
+endforeach()
+
 add_test(NAME debug_uart_host COMMAND ${Python3_EXECUTABLE} -m unittest production_test.test_debug_uart)
 set_tests_properties(debug_uart_host PROPERTIES WORKING_DIRECTORY "${PX4_SOURCE_DIR}" TIMEOUT 20)
 
@@ -264,6 +293,13 @@ add_test(NAME pwm_protocol_no_coloration COMMAND status_diagnostics_no_coloratio
 # Only MMIO, clock, IRQ and low-level allocation/compare calls are fixtures.
 configure_file("${PX4_SOURCE_DIR}/platforms/nuttx/NuttX/nuttx/arch/arm/include/imxrt/chip.h"
 	"${CMAKE_CURRENT_BINARY_DIR}/pwm_arch/arch/imxrt/chip.h" COPYONLY)
+set_source_files_properties(../sdcard_imxrt.cpp PROPERTIES COMPILE_OPTIONS "-nostdinc++")
+add_executable(sdcard_imxrt_test sdcard_imxrt_test.cpp ../sdcard_imxrt.cpp)
+target_include_directories(sdcard_imxrt_test PRIVATE pwm_stubs stubs
+	"${CMAKE_CURRENT_BINARY_DIR}/pwm_arch"
+	"${PX4_SOURCE_DIR}/platforms/nuttx/NuttX/nuttx/arch/arm/src/imxrt")
+target_compile_options(sdcard_imxrt_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME sdcard_imxrt COMMAND sdcard_imxrt_test)
 # Match the firmware's standard C++ header restriction for the actual adapter.
 # Test fixtures themselves use host standard-library containers.
 set_source_files_properties(../pwm_imxrt.cpp PROPERTIES COMPILE_OPTIONS "-nostdinc++")

@@ -1,4 +1,43 @@
-# Production-test identity, PWM, UART/CAN echo, EEPROM and sensor summary
+# Production-test identity, PWM, UART/CAN echo, EEPROM, SD card and sensor summary
+
+## SD card file-I/O test
+
+The production image does not mount the SD card at startup. Run:
+
+```text
+prodtest sdcard
+prodtest sdcard --request-id 002e --timeout-ms 3000
+```
+
+The test mounts the FAT-formatted card and checks for four-bit operation at
+nominally 49.5 MHz before writing. The fixture card must support high-speed mode;
+one-bit operation or fallback to 24.75 MHz fails. `bus_width` and `clock_hz`
+report the controller settings; frequency is derived from the active root clock
+and dividers, not electrically measured. A failure at `bus`, `bus_width` or
+`bus_clock` stops before file writes and still attempts unmount.
+
+It then writes a 65,537-byte pattern, flushes
+and closes the file, then reopens it and verifies its size and every byte.
+It repeats with the inverted pattern, deletes the test file and unmounts the
+card. Success requires both comparisons and cleanup to succeed.
+
+`/fs/microsd/prodtest_sdcard.tmp` is reserved scratch space. Each pass discards
+any existing contents; repeated tests reuse the same filename. The test does
+not format the card. Do not mount or use the card from another task during testing.
+
+Automation receives one `@PT_RESULT` frame: `status=OK` with diagnostics in
+`output`, or a failure status with diagnostics in `message`. The report identifies
+the failing stage and error; `owned_file_left=1` means file removal was not
+confirmed. A missing device reports `SD card not detected`.
+
+The manual timeout is ten seconds; automation supplies its own timeout.
+Blocking driver calls cannot be interrupted. This is a functional write/read
+check, without a power-cycle retention check. Known driver issues are described
+in `00-work-notes/sdcard-issue.md`.
+
+Host regressions cover bus-setting rejection and the real USDHC adapter using
+the checkout's register definitions, including divider decoding and clock-query
+errors. These checks do not replace verification on the target.
 
 ## EEPROM writability test (EVK and Salukini production images)
 
@@ -469,8 +508,8 @@ pre-experiment implementation.
 
 Linking explicitly depends on `arch_version`, which supplies the board identity
 API. The old capture executor's 8192-byte stack override remains removed.
-The production-test command now explicitly requests `STACK_MAIN 3072`, increasing
-its allocation by 1024 bytes over the former 2048-byte default. The observed
+The production-test command requests `STACK_MAIN 3072` to accommodate the bounded file
+test and tagged serialization. The observed
 usable stack is smaller because task setup, arguments and alignment consume part
 of that allocation; the exact post-change headroom needs target measurement.
 This changes only the `prodtest` task allocation.
@@ -724,7 +763,8 @@ cmake --build /tmp/prodtest-stage1-build -j 4
 ctest --test-dir /tmp/prodtest-stage1-build --output-on-failure
 ```
 
-The suite contains 45 checks. Three reversetext checks exercise actual command
+The suite contains 85 checks. Four SD checks cover the diagnostic, USDHC adapter
+and manual/tagged dispatch as described above. Three reversetext checks exercise actual command
 dispatch with diagnostics disabled/enabled, exact output, maximum sizing, invalid
 arguments, 100 repeated calls and rejection of unsupported tagged requests. A
 debug-UART Python check covers corpus identity/order and Windows line endings,

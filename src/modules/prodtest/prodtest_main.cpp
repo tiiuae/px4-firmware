@@ -33,6 +33,7 @@
 
 #include "pwm.hpp"
 #include "uart.hpp"
+#include "sdcard.hpp"
 #if defined(PRODTEST_EEPROM)
 #include "eeprom.hpp"
 #endif
@@ -90,6 +91,7 @@ controls PWM and runs raw binary UART echo on reviewed board ports.
 		 "All board PWM outputs: <0..%u> microseconds, or off to restore pre-test state", prodtest::PwmMaxPulseUs);
 	PRINT_MODULE_USAGE_COMMAND_DESCR("pwm", pwm_description);
 	PRINT_MODULE_USAGE_COMMAND_DESCR("uart", "start <LPUARTn> [--baud <rate>], stop, status or list");
+	PRINT_MODULE_USAGE_COMMAND_DESCR("sdcard", "Mount/test/clean up /dev/mmcsd0; requires /fs/microsd unmounted");
 #if defined(PRODTEST_EEPROM)
 	PRINT_MODULE_USAGE_COMMAND_DESCR("eeprom", "Verify writability of the reserved EEPROM page and restore its contents");
 #endif
@@ -411,7 +413,8 @@ int protocol_command(int argc, char *argv[])
 #else
 	const bool can = false;
 #endif
-	const bool supported = identity || pwm || uart || can || eeprom;
+	const bool sdcard = strcmp(argv[1], "sdcard") == 0;
+	const bool supported = identity || pwm || uart || can || eeprom || sdcard;
 
 	if (!supported) {
 		return result(id, "UNSUPPORTED_COMMAND", nullptr, "This operation does not support the result protocol.");
@@ -441,6 +444,12 @@ int protocol_command(int argc, char *argv[])
 		return result(id, "EXEC_TIMEOUT", nullptr, identity ?
 			      "Deadline expired before GUID read; no operation started." :
 			      "Deadline expired before dispatch; no operation started.");
+	}
+
+	if (sdcard) {
+		const auto reply = prodtest::sdcard_request(command_argc, argv, deadline);
+		return strcmp(reply.status, "OK") == 0 ? result(id, reply.status, reply.text) :
+		       result(id, reply.status, nullptr, reply.text);
 	}
 
 #if defined(PRODTEST_EEPROM)
@@ -526,6 +535,19 @@ int prodtest_main(int argc, char *argv[])
 
 	if (argc > 1 && strcmp(argv[1], "pwm") == 0) {
 		return prodtest::pwm_command(argc, argv);
+	}
+
+	if (argc > 1 && strcmp(argv[1], "sdcard") == 0) {
+		OperationGuard guard;
+
+		if (!guard.acquired) { PX4_INFO_RAW("prodtest sdcard: BUSY\n"); return 1; }
+
+		const auto reply = prodtest::sdcard_request(argc, argv);
+		pthread_mutex_lock(&result_mutex);
+		const bool written = fprintf(stdout, "%s\n", reply.text) >= 0;
+		const bool flushed = fflush(stdout) == 0;
+		pthread_mutex_unlock(&result_mutex);
+		return written && flushed && strcmp(reply.status, "OK") == 0 ? 0 : 1;
 	}
 
 #if defined(PRODTEST_EEPROM)

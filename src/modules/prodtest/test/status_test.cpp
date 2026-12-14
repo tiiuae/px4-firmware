@@ -155,6 +155,21 @@ uint64_t hrt_absolute_time()
 	return now;
 }
 #include "../prodtest_main.cpp"
+static uint64_t sdcard_deadline;
+static const char *sdcard_status = "OK";
+prodtest::SdcardReply prodtest::sdcard_request(int argc, char *argv[], uint64_t deadline)
+{
+	assert(argc >= 2 && strcmp(argv[1], "sdcard") == 0);
+	sdcard_deadline = deadline;
+	SdcardReply reply;
+	reply.status = argc == 2 ? sdcard_status : "INVALID_COMMAND";
+	// Near-maximum payload checks framing capacity and newline escaping.
+	memset(reply.text, 'x', sizeof(reply.text) - 1);
+	reply.text[20] = '\n';
+	reply.text[40] = '\n';
+	reply.text[60] = '\n';
+	return reply;
+}
 #if defined(PRODTEST_EEPROM)
 static unsigned eeprom_calls;
 static uint64_t eeprom_deadline;
@@ -520,6 +535,21 @@ static int protocol_diagnostic_tests()
 
 int main(int argc, char *argv[])
 {
+	if (argc > 1 && strcmp(argv[1], "sdcard") == 0) {
+		assert(invoke({"prodtest", "sdcard"}, 0).size() == sizeof(prodtest::SdcardReply{}.text));
+		assert(sdcard_deadline == 0);
+		invoke({"prodtest", "sdcard", "extra"}, 1);
+		const auto framed = invoke({"prodtest", "sdcard", "--request-id", "002a", "--timeout-ms", "10000"}, 0);
+		assert(framed.find("\"status\":\"OK\"") != std::string::npos);
+		assert(framed.find("\\u000a") != std::string::npos && framed.find('\n') == framed.size() - 1);
+		assert(sdcard_deadline == fixture_now + 10000000);
+		sdcard_status = "SDCARD_FAILED";
+		const auto failed = invoke({"prodtest", "sdcard", "--request-id", "002b", "--timeout-ms", "10000"}, 1);
+		assert(failed.find("\"status\":\"SDCARD_FAILED\"") != std::string::npos);
+		assert(failed.find("\"output\":null,\"message\":") != std::string::npos);
+		assert(failed.find('\n') == failed.size() - 1);
+		return 0;
+	}
 #if defined(PRODTEST_EEPROM)
 	if (argc > 1 && strcmp(argv[1], "eeprom") == 0) {
 		assert(invoke({"prodtest", "eeprom"}, 0) == std::string(EepromSuccess) + "\n");
