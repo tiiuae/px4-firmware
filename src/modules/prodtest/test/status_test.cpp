@@ -1,6 +1,7 @@
 // Compile the real CLI against deterministic topic samples. Preserve the
 // existing text and exit behavior, including accepting trailing status args.
 #include <assert.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -155,6 +156,39 @@ uint64_t hrt_absolute_time()
 	return now;
 }
 #include "../prodtest_main.cpp"
+static uint32_t rtc_seconds = 1794214114;
+static bool rtc_running = true;
+static unsigned rtc_reads, rtc_writes;
+static int rtc_error;
+static bool rtc_overlap;
+static uint64_t rtc_deadline;
+static uint32_t rtc_elapsed;
+int prodtest::rtc_get(uint32_t &seconds, bool &running, uint64_t deadline)
+{
+	++rtc_reads;
+	rtc_deadline = deadline;
+	fixture_now += uint64_t(rtc_elapsed) * 1000000;
+	rtc_seconds += rtc_elapsed;
+	seconds = rtc_seconds;
+	running = rtc_running;
+	return rtc_error;
+}
+int prodtest::rtc_set(uint32_t seconds, uint64_t deadline)
+{
+	++rtc_writes;
+	rtc_deadline = deadline;
+
+	if (rtc_overlap) {
+		rtc_overlap = false;
+		char app[] = "prodtest", command[] = "rtc", get[] = "get";
+		char *args[] = {app, command, get, nullptr};
+		assert(prodtest_main(3, args) == 1);
+	}
+
+	if (!rtc_error) { rtc_seconds = seconds; rtc_running = true; }
+
+	return rtc_error;
+}
 static uint64_t sdcard_deadline;
 static const char *sdcard_status = "OK";
 prodtest::SdcardReply prodtest::sdcard_request(int argc, char *argv[], uint64_t deadline)
@@ -535,6 +569,51 @@ static int protocol_diagnostic_tests()
 
 int main(int argc, char *argv[])
 {
+	if (argc > 1 && strcmp(argv[1], "rtc") == 0) {
+		protocol_fixture = true;
+		assert(invoke({"prodtest", "rtc", "get"}, 0) == "RTC BBNSM: epoch_seconds=1794214114 running=1\n");
+		assert(rtc_deadline == fixture_now + 100000);
+		for (const std::string value : {"", "-1", "+1", "1.5", " 1", "1 ", "0x10", "123x",
+			     "4294967296", "999999999999999999999999"}) {
+			const unsigned reads = rtc_reads, writes = rtc_writes;
+			invoke({"prodtest", "rtc", "set", value}, 1);
+			assert(rtc_reads == reads && rtc_writes == writes);
+		}
+		for (const auto &words : std::vector<std::vector<std::string>>{
+			     {"prodtest", "rtc"}, {"prodtest", "rtc", "read"}, {"prodtest", "rtc", "set"},
+			     {"prodtest", "rtc", "get", "1"}, {"prodtest", "rtc", "set", "1", "extra"}}) {
+			const unsigned reads = rtc_reads, writes = rtc_writes;
+			invoke(words, 1);
+			assert(rtc_reads == reads && rtc_writes == writes);
+		}
+		for (const std::string value : {"0", "1", "00042", "2147483648", "4294967295"}) {
+			invoke({"prodtest", "rtc", "set", value}, 0);
+		}
+		assert(rtc_seconds == UINT32_MAX && rtc_writes == 5);
+		rtc_running = false;
+		assert(invoke({"prodtest", "rtc", "get"}, 0) == "RTC BBNSM: epoch_seconds=4294967295 running=0\n");
+		rtc_overlap = true;
+		invoke({"prodtest", "rtc", "set", "123"}, 0);
+		assert(output.find("prodtest rtc: BUSY\n") != std::string::npos && rtc_seconds == 123);
+		const auto framed = invoke({"prodtest", "rtc", "get", "--request-id", "002a", "--timeout-ms", "1000"}, 0);
+		assert(framed.find("\"status\":\"OK\"") != std::string::npos);
+		assert(framed.find("RTC BBNSM: epoch_seconds=123 running=1") != std::string::npos);
+		assert(rtc_deadline == fixture_now + 1000000);
+		invoke({"prodtest", "rtc", "set", "456", "--request-id", "002b", "--timeout-ms", "1000"}, 0);
+		assert(rtc_seconds == 456);
+		rtc_elapsed = 3; // A preempted task may read back several seconds later.
+		invoke({"prodtest", "rtc", "set", "456", "--request-id", "002b", "--timeout-ms", "10000"}, 0);
+		assert(rtc_seconds == 459);
+		rtc_elapsed = 0;
+		rtc_error = -EIO;
+		const auto failed = invoke({"prodtest", "rtc", "set", "789", "--request-id", "002c", "--timeout-ms", "1000"}, 1);
+		assert(failed.find("\"status\":\"RTC_FAILED\"") != std::string::npos);
+		assert(failed.find("time may have changed or stopped") != std::string::npos);
+		rtc_error = -ETIMEDOUT;
+		const auto timeout = invoke({"prodtest", "rtc", "get", "--request-id", "002d", "--timeout-ms", "1"}, 1);
+		assert(timeout.find("\"status\":\"EXEC_TIMEOUT\"") != std::string::npos);
+		return 0;
+	}
 	if (argc > 1 && strcmp(argv[1], "sdcard") == 0) {
 		assert(invoke({"prodtest", "sdcard"}, 0).size() == sizeof(prodtest::SdcardReply{}.text));
 		assert(sdcard_deadline == 0);

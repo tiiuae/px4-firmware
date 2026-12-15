@@ -1,5 +1,21 @@
 # Production test command runners
 
+## Epoch/time conversion
+
+`epoc2time.py` converts either direction automatically. All times are **UTC**;
+the human format is `YYYYMMDD-HHMMSS` with a 24-hour clock.
+
+```sh
+python3 production_test/epoc2time.py 1794214114
+# 20261109-084834
+python3 production_test/epoc2time.py 20261109-084834
+# 1794214114
+```
+
+The output contains only the converted value. Invalid dates/formats fail with
+an error. No third-party packages are needed. Check with
+`python3 -m unittest production_test.test_epoc2time`.
+
 ## EVK CAN echo development (ICP DAS I-7565M-FD)
 
 Build/upload `ssrc_imxrt1180-evk_prodtest` with CAN support, then run

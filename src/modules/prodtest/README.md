@@ -1,4 +1,86 @@
-# Production-test identity, PWM, UART/CAN echo, EEPROM, SD card and sensor summary
+# Production-test identity, PWM, UART/CAN echo, EEPROM, SD card, RTC and sensor summary
+
+## Internal hardware RTC (EVK and Salukini production images)
+
+```sh
+prodtest rtc set 1794214114
+prodtest rtc get
+prodtest rtc get --request-id 002f --timeout-ms 1000
+```
+
+These commands access the RT1189 **BBNSM** counter directly, independently of
+the OS clock. `set` accepts decimal Unix UTC seconds from 0 through 4294967295
+(the hardware's unsigned 32-bit seconds range), clears fractional seconds and
+starts the counter. `get` performs no writes and prints, for example:
+
+```text
+RTC BBNSM: epoch_seconds=1794214114 running=1
+```
+
+`running=0` means the counter is stopped; reading it does not start it. A
+successful set includes running-counter readback. Invalid input never accesses
+hardware. Both commands support the existing tagged result protocol, including
+optional diagnostics. They share production-operation ownership; overlapping
+operations return `BUSY`. Manual requests have a 100 ms budget. Register polling
+uses the monotonic HRT clock, independently of any wall-clock adjustment.
+
+Set stops/programs/restarts the counter while preserving unrelated BBNSM control
+fields. If stopping fails or the budget expires before programming, it attempts
+to restore the previous enable state. After programming, it always attempts to
+start the new time, including on timeout. Cleanup has a separate 10 ms budget;
+this can exceed the requested deadline. `RTC_FAILED` or `EXEC_TIMEOUT` after set
+can leave time changed or the counter stopped; inspect `prodtest rtc get`.
+Only these commands may own BBNSM during testing; no concurrent firmware/core
+may modify its counter or control register. No alarms, calibration, backup GPRs
+or secure BBSM RTC are modified. There is no boot-time initialization or OS RTC
+driver registration, and the counter is not stopped when the shell disconnects.
+
+`system_time` remains enabled. NuttX `CONFIG_RTC` remains disabled, so its
+`clock_settime()` path does not call `up_rtc_settime()`. To check independence:
+
+1. Read `system_time get`, set a distinct epoch with `prodtest rtc set`, then
+   read both clocks. The hardware clock should change while system time advances
+   normally.
+2. Set a different epoch with `system_time set`, then read both clocks again.
+   BBNSM should continue from its prior time.
+3. Read BBNSM several seconds apart and compare its elapsed seconds against the
+   station's monotonic clock. Account for command latency and one-second output
+   resolution. MAVLink time synchronization may independently adjust OS time.
+
+Normal EVK power is sufficient for these tests; no battery is required. Retention
+after main-power removal requires backup power on `VDD_BBSM_IN` (EVK J7/D9 path;
+J7 is DNP in schematic SPF-50577 C4, sheet 5). A ticking counter alone does not
+qualify Y1: the processor can fall back to its internal 32 kHz RC oscillator.
+Reboot/backup retention, crystal accuracy and final-product hardware require
+separate qualification. Register definitions/enable encodings follow
+IMXRT1180RM Rev. 10, Chapter 25; fractional time uses 15 bits at 32.768 kHz.
+
+### Planned final-product battery-backup test
+
+The production objective is to verify the assembled product's battery-backup
+path keeps the RTC running through main-power loss. Processor/crystal accuracy
+qualification is outside this test's scope. The existing set/get pair is
+sufficient; no additional firmware command is required.
+
+1. Connect the backup battery and power the UUT normally. Run
+   `prodtest rtc set <unix_epoch_seconds>` and require a successful result.
+2. Run `prodtest rtc get`, require `running=1`, and record its `epoch_seconds`
+   alongside the test station's monotonic time as the baseline.
+3. Switch off all UUT main-power sources for a defined interval, leaving the
+   backup battery connected. Ensure fixture/communication connections do not
+   keep the UUT powered through another path.
+4. Restore main power and wait for the UUT to boot and become reachable. Do not
+   set or initialize the hardware RTC during startup or before the final read.
+5. Run `prodtest rtc get` and record the result and station monotonic time.
+   Require `running=1` and an RTC time increase consistent with the station's
+   total elapsed time since the baseline, including power-off time, boot time
+   and communication delays. Allow for command latency and one-second output
+   resolution; `running=1` alone is not sufficient to pass.
+
+Define the power-off duration and allowed elapsed-time difference in the station
+test specification. The off interval must be long enough to distinguish a
+counter that stopped while power was absent from one that kept counting within
+that tolerance. Final-product execution of this sequence remains pending.
 
 ## SD card file-I/O test
 
@@ -763,7 +845,15 @@ cmake --build /tmp/prodtest-stage1-build -j 4
 ctest --test-dir /tmp/prodtest-stage1-build --output-on-failure
 ```
 
-The suite contains 85 checks. Four SD checks cover the diagnostic, USDHC adapter
+The suite contains 89 checks. Four RTC checks exercise the actual parser and
+manual/tagged dispatch with diagnostics enabled/disabled, uint32 boundaries,
+invalid input without hardware access, busy ownership, and hardware failures.
+The actual BBNSM adapter runs against controlled MMIO/clock fixtures for split-read
+rollover, unstable reads, set sequencing, unrelated-bit preservation, stopped
+reads, stop/start failures, readback mismatch and restart after timeout. These
+checks do not validate physical register access, clock accuracy or retention.
+Configuration checks preserve `system_time` and disabled NuttX RTC synchronization.
+Four SD checks cover the diagnostic, USDHC adapter
 and manual/tagged dispatch as described above. Three reversetext checks exercise actual command
 dispatch with diagnostics disabled/enabled, exact output, maximum sizing, invalid
 arguments, 100 repeated calls and rejection of unsupported tagged requests. A

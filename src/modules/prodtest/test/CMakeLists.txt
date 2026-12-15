@@ -177,6 +177,10 @@ add_test(NAME protocol_diag_disabled COMMAND status_test diag)
 add_test(NAME protocol_diag_enabled COMMAND status_diagnostics_test diag)
 add_test(NAME protocol_diag_no_coloration COMMAND status_diagnostics_no_coloration_test diag)
 
+add_test(NAME rtc_cli COMMAND status_test rtc)
+add_test(NAME rtc_cli_diagnostics COMMAND status_diagnostics_test rtc)
+add_test(NAME rtc_cli_no_coloration COMMAND status_diagnostics_no_coloration_test rtc)
+
 foreach(cli_target status_test status_diagnostics_test status_diagnostics_no_coloration_test)
 	add_test(NAME uart_dispatch_${cli_target} COMMAND ${cli_target} uart)
 	add_test(NAME reversetext_${cli_target} COMMAND ${cli_target} reversetext)
@@ -375,3 +379,15 @@ add_executable(mavlink_hil_test mavlink_hil_test.cpp)
 target_include_directories(mavlink_hil_test PRIVATE mavlink_hil_stubs "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_options(mavlink_hil_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_test(NAME mavlink_hil_without_mixer COMMAND mavlink_hil_test)
+
+foreach(cli_target status_test status_diagnostics_test status_diagnostics_no_coloration_test
+	can_dispatch_test eeprom_dispatch_test sdcard_dispatch_ON sdcard_dispatch_OFF)
+	target_sources(${cli_target} PRIVATE ../rtc.cpp)
+endforeach()
+
+set_source_files_properties(../rtc.cpp ../rtc_imxrt.cpp PROPERTIES COMPILE_OPTIONS "-nostdinc++")
+add_executable(rtc_hardware_test rtc_hardware_test.cpp ../rtc.cpp ../rtc_imxrt.cpp)
+target_include_directories(rtc_hardware_test PRIVATE pwm_stubs stubs)
+target_compile_options(rtc_hardware_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME rtc_hardware COMMAND rtc_hardware_test)
+set_tests_properties(rtc_hardware rtc_cli rtc_cli_diagnostics rtc_cli_no_coloration PROPERTIES TIMEOUT 10)
