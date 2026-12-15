@@ -291,10 +291,6 @@ jobs:
           container_output_label=$(echo ${container_name}|sed 's/:/<br>/')
           echo "OUTPUT[(${container_output_label})]" >> $GITHUB_STEP_SUMMARY
 
-          # ota container output (px4-firmware-ota-container instead of px4-fwupdater)
-          ota_container_label=$(echo ${container_name}|sed 's/px4-firmware/px4-firmware-ota-container/')
-          echo "OTA_OUTPUT[(${ota_container_label})]" >> $GITHUB_STEP_SUMMARY
-
           # links
           echo "PX4-SHA --> BUILD"                 >> $GITHUB_STEP_SUMMARY
           echo "FPGA-V2 --> BUILD"                 >> $GITHUB_STEP_SUMMARY
@@ -303,7 +299,6 @@ jobs:
           echo "FPGA-FMU2 --> BUILD"               >> $GITHUB_STEP_SUMMARY
 
           echo "BUILD --> OUTPUT"                  >> $GITHUB_STEP_SUMMARY
-          echo "BUILD --> OTA_OUTPUT"              >> $GITHUB_STEP_SUMMARY
           # end mermaid flowchart
           echo '```'                               >> $GITHUB_STEP_SUMMARY
 
@@ -347,16 +342,13 @@ jobs:
           # separator
           echo '---' >> $GITHUB_STEP_SUMMARY
 
-          echo "### Zeroize and flash FPGA and PX4" >> $GITHUB_STEP_SUMMARY
-          echo "To zeroize the device as new and flash px4 firmware, FPGA and RD certificate to your Saluki with fpga-flashing -tool, you can use the following command:" >> $GITHUB_STEP_SUMMARY
-          echo "please notice that FPGA flashing needs FlashPro connected" >> $GITHUB_STEP_SUMMARY
-          flash_tool_cmd='./flash.sh  --update-package '
+          echo "### Flash NXP with flash_nxp.sh" >> $GITHUB_STEP_SUMMARY
+          echo "To flash the NXP based Saluki (for example saluki-pro), you can use the following command:" >> $GITHUB_STEP_SUMMARY
+          flash_tool_cmd='./flash_nxp.sh --target saluki-pro '
           flash_tool_cmd+=$container_name
-          flash_tool_cmd+=' --zeroize --fpga --px4 --rdc'
           echo '```shell' >> $GITHUB_STEP_SUMMARY
           echo "${flash_tool_cmd}" >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
-          echo 'For more info please see: https://github.com/tiiuae/fpga-flashing/#usage' >> $GITHUB_STEP_SUMMARY
 
   upload-minimal-ota-container:
     name: upload minimal ota container to docker registry
