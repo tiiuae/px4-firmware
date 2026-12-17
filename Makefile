@@ -218,8 +218,17 @@ ALL_CONFIG_TARGETS := $(shell find boards -maxdepth 3 -mindepth 3 -name '*.px4bo
 #  Do not put any spaces between function arguments.
 
 # All targets.
-$(ALL_CONFIG_TARGETS):
+PHY_STAGE_TARGETS := ssrc_imxrt1180-evk_prodtest ssrc_salukini_prodtest
+ifeq ($(PX4_PHY_BUILD_ROOT),$(SRC_DIR))
+PHY_STAGE_TARGETS :=
+endif
+
+$(filter-out $(PHY_STAGE_TARGETS),$(ALL_CONFIG_TARGETS)):
 	@$(call cmake-build,$@$(BUILD_DIR_SUFFIX))
+
+# Only production targets copy/patch sources. Default builds keep their old path.
+$(PHY_STAGE_TARGETS):
+	@python3 Tools/prodtest/build_phy.py "$@" -- $(ARGS)
 
 # Filter for only default targets to allow omiting the "_default" postfix
 CONFIG_TARGETS_DEFAULT := $(patsubst %_default,%,$(filter %_default,$(ALL_CONFIG_TARGETS)))

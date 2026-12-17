@@ -35,6 +35,7 @@
 #include "uart.hpp"
 #include "sdcard.hpp"
 #include "rtc.hpp"
+#include "phy.hpp"
 #if defined(PRODTEST_EEPROM)
 #include "eeprom.hpp"
 #endif
@@ -94,6 +95,7 @@ controls PWM and runs raw binary UART echo on reviewed board ports.
 	PRINT_MODULE_USAGE_COMMAND_DESCR("uart", "start <LPUARTn> [--baud <rate>], stop, status or list");
 	PRINT_MODULE_USAGE_COMMAND_DESCR("sdcard", "Mount/test/clean up /dev/mmcsd0; requires /fs/microsd unmounted");
 	PRINT_MODULE_USAGE_COMMAND_DESCR("rtc", "get, or set <decimal Unix UTC seconds>; direct BBNSM hardware clock");
+	PRINT_MODULE_USAGE_COMMAND_DESCR("phy", "All reviewed PHYs; USB control, Ethernet cables disconnected; interrupts Ethernet");
 #if defined(PRODTEST_EEPROM)
 	PRINT_MODULE_USAGE_COMMAND_DESCR("eeprom", "Verify writability of the reserved EEPROM page and restore its contents");
 #endif
@@ -417,7 +419,8 @@ int protocol_command(int argc, char *argv[])
 #endif
 	const bool sdcard = strcmp(argv[1], "sdcard") == 0;
 	const bool rtc = strcmp(argv[1], "rtc") == 0;
-	const bool supported = identity || pwm || uart || can || eeprom || sdcard || rtc;
+	const bool phy = strcmp(argv[1], "phy") == 0;
+	const bool supported = identity || pwm || uart || can || eeprom || sdcard || rtc || phy;
 
 	if (!supported) {
 		return result(id, "UNSUPPORTED_COMMAND", nullptr, "This operation does not support the result protocol.");
@@ -447,6 +450,12 @@ int protocol_command(int argc, char *argv[])
 		return result(id, "EXEC_TIMEOUT", nullptr, identity ?
 			      "Deadline expired before GUID read; no operation started." :
 			      "Deadline expired before dispatch; no operation started.");
+	}
+
+	if (phy) {
+		const auto reply = prodtest::phy_request(command_argc, argv, deadline);
+		return strcmp(reply.status, "OK") == 0 ? result(id, reply.status, reply.text) :
+		       result(id, reply.status, nullptr, reply.text);
 	}
 
 	if (rtc) {
@@ -544,6 +553,17 @@ int prodtest_main(int argc, char *argv[])
 
 	if (argc > 1 && strcmp(argv[1], "pwm") == 0) {
 		return prodtest::pwm_command(argc, argv);
+	}
+
+	if (argc > 1 && strcmp(argv[1], "phy") == 0) {
+		OperationGuard guard;
+		if (!guard.acquired) { PX4_INFO_RAW("prodtest phy: BUSY\n"); return 1; }
+		const auto reply = prodtest::phy_request(argc, argv);
+		pthread_mutex_lock(&result_mutex);
+		const bool written = fprintf(stdout, "%s\n", reply.text) >= 0;
+		const bool flushed = fflush(stdout) == 0;
+		pthread_mutex_unlock(&result_mutex);
+		return written && flushed && strcmp(reply.status, "OK") == 0 ? 0 : 1;
 	}
 
 	if (argc > 1 && strcmp(argv[1], "rtc") == 0) {

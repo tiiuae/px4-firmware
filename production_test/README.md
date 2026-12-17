@@ -856,3 +856,70 @@ Protocol stack coloration now includes result serialization, but still excludes
 subsequent diagnostic printing/flush and task exit. Heap snapshots exclude task
 and shell creation/destruction. These remain observations rather than a proof
 of memory stability or worst-case stack use. Bare manual diagnostics are unchanged.
+
+## PHY loopback (EVK) and final-product stubs
+
+`prodtest phy` now has one reviewed working implementation for EVK ETH3/J31 and
+two explicit, non-operational Salukini PHY slots. EVK device runs include passes
+and intermittent receive CRC failures; hardware qualification remains pending.
+Use the USB station configuration and disconnect all Ethernet cables for the test:
+
+```sh
+uv run --locked python uut_command.py --command "prodtest phy" --timeout-ms 10000
+```
+
+For repeated investigation on the same image, disconnect the Ethernet cable,
+keep USB connected, and run from `production_test/`:
+
+```sh
+uv run --locked python phy_repeat.py --runs 100 --log phy-repeat-001.jsonl
+```
+
+`phy_repeat.py` calls `uut_command.run()` for every operation, reusing its
+station lock, request IDs, response validation and configured response margin. It uses
+the adjacent `station.json` by default; `--station <path>` selects another existing
+station configuration. Each call has a 10000 ms firmware timeout including cleanup. It prints one
+result per run and stops at the first device failure, connection/protocol error
+or interruption, without retrying an uncertain operation. Exit code zero means
+all requested runs returned firmware status `OK`; a failed run returns nonzero.
+
+The required `--log` names a new file, never overwriting an existing capture.
+Timestamped JSONL records contain the run index, complete diagnostic chunks
+delivered by the shared command API (without its usual 8192-byte diagnostic-tail
+limit), structured results and a final summary. Current firmware has removed the
+temporary `PHYDBG` output; existing captures can still contain it.
+Records are flushed as written; abrupt termination or log I/O failure can leave
+a partial capture without a summary. This is diagnostic evidence, not proof
+that the USB transport delivered every device log byte. No cable switching,
+reboot, ping or firmware update is automated. Keep the existing image and supply
+the capture containing the first failing run.
+
+Host regression checks (no device required):
+
+```sh
+python3 -m unittest production_test.test_phy_repeat
+```
+
+Run that check from the repository root. It covers repeated success, stopping on
+the first failure/timeout/interruption, complete diagnostic retention, existing
+log protection and argument validation.
+
+Run this from `production_test`, after setting the actual USB serial endpoint in
+`station.json` as for other commands. Production automation uses USB; the runner
+does not add a PHY-specific transport check or response-margin override. Firmware
+reserves the final 1000 ms of its supplied timeout for cleanup; the host preserves
+the configured `response_margin_ms`, as for other commands. This reserve adds no
+fixed delay. The firmware runs all board-listed slots without a port selector.
+
+EVK success requires identification, exact comparison of 32 frames through PHY
+PCS loopback at programmed 1000/full, and verified restoration. PHY-only BIST/TDR
+are reported unsupported. Salukini reports both slots as `NOT_IMPLEMENTED` and
+returns failure, with no invented pin/address/interface mappings or hardware access.
+Ethernet traffic through the shared EVK switch is interrupted during the test.
+After restoration failure, reboot before another attempt.
+
+Firmware build preparation, NuttX patches and their regression tests belong to
+`Tools/prodtest/` in the firmware repository. See
+[firmware build configuration](../src/modules/prodtest/README.md#build-and-board-configuration)
+and [PHY contracts](../src/modules/prodtest/README.md#phy-diagnostics-prodtest-phy).
+The host tools in this directory are not required by the firmware build.

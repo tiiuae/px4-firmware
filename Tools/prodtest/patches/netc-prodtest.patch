@@ -1,0 +1,782 @@
+--- a/arch/arm/src/imxrt/Kconfig
++++ b/arch/arm/src/imxrt/Kconfig
+@@ -3704,4 +3704,12 @@
+
+ endmenu # Progmem configuration
+
++config IMXRT_NETC_PRODTEST
++	bool "Production-only NETC diagnostic ownership"
++	default n
++	depends on IMXRT_NETC
++	---help---
++		For isolated production builds only. Provides exclusive, cable-free
++		PHY diagnostics through the existing DMA driver.
++
+ endif # ARCH_CHIP_IMXRT
+--- a/arch/arm/src/imxrt/imxrt_netc.c
++++ b/arch/arm/src/imxrt/imxrt_netc.c
+@@ -23,6 +23,10 @@
+ #include <nuttx/wqueue.h>
+ #include <nuttx/net/ethernet.h>
+ #include <nuttx/net/netdev_lowerhalf.h>
++#ifdef CONFIG_IMXRT_NETC_PRODTEST
++#  include <unistd.h>
++#  include <nuttx/net/netc_prodtest.h>
++#endif
+
+ #include "imxrt_netc_priv.h"
+ #include "imxrt_clockconfig.h"
+@@ -101,6 +105,11 @@
+   uint16_t txclean;
+   uint16_t rxcons;
+   bool rxdiscard;
++#ifdef CONFIG_IMXRT_NETC_PRODTEST
++  bool diagnostic;
++  bool diagnostic_io;
++  bool diagnostic_error;
++#endif
+ };
+
+ /****************************************************************************
+@@ -113,6 +122,9 @@
+                               netpkt_t *packet);
+ static netpkt_t *imxrt_netc_receive(struct netdev_lowerhalf_s *lower);
+ static void imxrt_netc_reclaim(struct netdev_lowerhalf_s *lower);
++#ifdef CONFIG_IMXRT_NETC_PRODTEST
++static void imxrt_netc_prodtest_watchdog(struct imxrt_netc_s *priv);
++#endif
+ #ifdef CONFIG_NET_MCASTGROUP
+ static int imxrt_netc_multicast(struct netdev_lowerhalf_s *lower,
+                                const uint8_t *mac);
+@@ -667,6 +679,14 @@
+       return;
+     }
+
++#ifdef CONFIG_IMXRT_NETC_PRODTEST
++  if (priv->diagnostic)
++    {
++      imxrt_netc_prodtest_watchdog(priv);
++      goto reschedule;
++    }
++#endif
++
+   if (priv->hw->attachment == IMXRT_NETC_SWITCH)
+     {
+       imxrt_netc_switch_link(&linkmask);
+@@ -710,6 +730,10 @@
+     }
+
+   imxrt_netc_carrier(priv, linkmask);
++
++#ifdef CONFIG_IMXRT_NETC_PRODTEST
++reschedule:
++#endif
+   ret = work_queue(LPWORK, &priv->linkwork, imxrt_netc_linkwork, priv,
+                    NETC_LINK_INTERVAL);
+   if (ret < 0)
+@@ -728,6 +752,9 @@
+   uint8_t linkmask = 0;
+   int ret;
+
++#ifdef CONFIG_IMXRT_NETC_PRODTEST
++  if (priv->diagnostic) { return -EBUSY; }
++#endif
+   if (priv->state == NETC_UP)
+     {
+       return OK;
+@@ -764,6 +791,10 @@
+   struct imxrt_netc_s *priv = (struct imxrt_netc_s *)lower;
+   bool failed = priv->state == NETC_FAILED;
+   int ret;
++
++#ifdef CONFIG_IMXRT_NETC_PRODTEST
++  if (priv->diagnostic) { return -EBUSY; }
++#endif
+
+   if (priv->state == NETC_DOWN)
+     {
+@@ -834,6 +865,9 @@
+           nerr("NETC transmit descriptor error: %08lx\n",
+                (unsigned long)flags);
+           NETDEV_TXERRORS(&lower->netdev);
++#ifdef CONFIG_IMXRT_NETC_PRODTEST
++          priv->diagnostic_error = true;
++#endif
+         }
+
+       DEBUGASSERT(priv->txpacket[priv->txclean] != NULL);
+@@ -859,6 +893,9 @@
+       return -ENETDOWN;
+     }
+
++#ifdef CONFIG_IMXRT_NETC_PRODTEST
++  if (priv->diagnostic && !priv->diagnostic_io) { return -EBUSY; }
++#endif
+   if (length < ETH_HDRLEN || length > NETC_PACKET_SIZE)
+     {
+       return -EMSGSIZE;
+@@ -918,6 +955,9 @@
+   bool discard;
+   int ret;
+
++#ifdef CONFIG_IMXRT_NETC_PRODTEST
++  if (priv->diagnostic && !priv->diagnostic_io) { return NULL; }
++#endif
+   while (priv->state == NETC_UP && budget-- != 0)
+     {
+       producer = getreg32(RXREG(priv, NETC_BDR_PIR)) & NETC_BDR_INDEX_MASK;
+@@ -926,6 +966,9 @@
+         {
+           nerr("NETC receive DMA error, producer %u\n", producer);
+           NETDEV_RXERRORS(&lower->netdev);
++#ifdef CONFIG_IMXRT_NETC_PRODTEST
++          priv->diagnostic_error = true;
++#endif
+           imxrt_netc_fault(priv);
+           return NULL;
+         }
+@@ -978,10 +1021,450 @@
+         }
+
+       NETDEV_RXDROPPED(&lower->netdev);
++#ifdef CONFIG_IMXRT_NETC_PRODTEST
++      priv->diagnostic_error = true;
++#endif
+     }
+
+   return NULL;
+ }
++
++#ifdef CONFIG_IMXRT_NETC_PRODTEST
++/* Production diagnostic ownership; all helpers below require the network lock. */
++static struct
++{
++  struct imxrt_netc_s *priv;
++  uint32_t generation;
++  pid_t owner;
++  clock_t started;
++  clock_t duration;
++  unsigned port;
++  uint16_t original_page;
++  uint16_t page;
++  uint32_t mac_errors[4];
++  bool mac_enabled;
++  unsigned count;
++  struct { uint16_t page; uint16_t reg; uint16_t value; } journal[8];
++  int ended;
++  bool poisoned;
++} g_prodtest;
++
++/* RM 53.4.6.9: receive FCS/error/drop and transmit error counter low words. */
++static const unsigned g_prodtest_error_offsets[] = {0x128, 0x138, 0x158, 0x238};
++
++/* All helpers below require the network lock. */
++static int prodtest_mdio(unsigned reg, uint16_t *value, bool write)
++{
++  int mdio = g_prodtest.priv->hw->ports[g_prodtest.port].mdio;
++  int address = imxrt_netc_switch_phyaddr(g_prodtest.port);
++  if (address < 0) { return address; }
++  return write ? imxrt_netc_mdio_write(mdio, address, reg, *value) :
++                 imxrt_netc_mdio_read(mdio, address, reg, value);
++}
++
++/** Fail new MAC errors, including frames discarded before RX DMA sees them.
++ * Network lock held. Compare low-word deltas with this lease's baseline so
++ * historical errors and a single counter wrap do not create false results.
++ * A packet-test error does not imply failed register restoration.
++ */
++static int prodtest_mac_error(void)
++{
++  uintptr_t mac = IMXRT_NETC_SW_MAC(
++    g_prodtest.priv->hw->ports[g_prodtest.port].reg_idx);
++  uint32_t delta[4];
++  for (unsigned i = 0; i < nitems(delta); ++i)
++    {
++      delta[i] = getreg32(mac + g_prodtest_error_offsets[i]) -
++                 g_prodtest.mac_errors[i];
++    }
++
++  if ((delta[0] | delta[1] | delta[2] | delta[3]) == 0) { return OK; }
++  return delta[0] || delta[1] ? -EILSEQ : -EIO;
++}
++
++static int prodtest_check(uint32_t token)
++{
++  if (token == 0 || token != g_prodtest.generation ||
++      g_prodtest.priv == NULL || g_prodtest.owner != getpid())
++    {
++      return -ESTALE;
++    }
++
++  if (g_prodtest.priv->state != NETC_UP)
++    {
++      return -EIO;
++    }
++
++  return (clock_t)(clock_systime_ticks() - g_prodtest.started) >= g_prodtest.duration ? -ETIMEDOUT : OK;
++}
++
++/** Restore even after an expired lease or DMA fault; never resume uncertain state. */
++static int prodtest_finish(bool clean)
++{
++  struct imxrt_netc_s *priv = g_prodtest.priv;
++  uint16_t value;
++  uint16_t actual;
++  int result = OK;
++  int ret;
++
++  /* PHY mode changes can change RXC. Stop MAC before restoring PHY state. */
++  unsigned port = priv->hw->ports[g_prodtest.port].reg_idx;
++  ret = imxrt_netc_port_mode(IMXRT_NETC_SW_PORT(port),
++                             IMXRT_NETC_SW_MAC(port), PHY_TYPE_RGMII, 0);
++  if (ret < 0) { result = ret; }
++  g_prodtest.mac_enabled = false;
++
++  while (g_prodtest.count > 0)
++    {
++      unsigned i = --g_prodtest.count;
++      value = g_prodtest.journal[i].page;
++      ret = prodtest_mdio(31, &value, true);
++      if (ret == OK)
++        {
++          value = g_prodtest.journal[i].value;
++          /* IEEE BMCR restart is a pulse, not persistent saved state. */
++          if (g_prodtest.journal[i].reg == 0 && (value & 0x1000) != 0)
++            {
++              value |= 0x0200;
++            }
++
++          ret = prodtest_mdio(g_prodtest.journal[i].reg, &value, true);
++          if (ret == OK)
++            {
++              ret = prodtest_mdio(g_prodtest.journal[i].reg, &actual, false);
++              if (ret == OK &&
++                  ((actual ^ value) & (g_prodtest.journal[i].reg == 0 ?
++                                      0x7dff : 0xffff)) != 0)
++                {
++                  ret = -EIO;
++                }
++            }
++        }
++
++      if (ret < 0) { result = ret; }
++    }
++
++  value = g_prodtest.original_page;
++  ret = prodtest_mdio(31, &value, true);
++  if (ret == OK) { ret = prodtest_mdio(31, &actual, false); }
++  if (ret < 0 || actual != value) { result = -EIO; }
++
++  /* Normal reclaim must complete before releasing the diagnostic TX quota. */
++  imxrt_netc_reclaim(&priv->lower);
++  if (priv->state != NETC_UP || priv->txclean != priv->txprod)
++    {
++      result = -EIO;
++    }
++
++  priv->diagnostic_io = true;
++  for (unsigned i = 0; i < NETC_RX_SLOTS; ++i)
++    {
++      netpkt_t *packet = imxrt_netc_receive(&priv->lower);
++      if (packet == NULL) { break; }
++      netpkt_free(&priv->lower, packet, NETPKT_RX);
++      if (clean) { result = -EBADMSG; }
++    }
++
++  priv->diagnostic_io = false;
++  if (priv->diagnostic_error) { result = -EIO; }
++  ret = imxrt_netc_switch_prodtest(g_prodtest.port, false);
++  if (ret < 0) { result = ret; }
++  if (priv->state != NETC_UP) { result = -EIO; }
++  priv->diagnostic = false;
++  g_prodtest.priv = NULL;
++  g_prodtest.ended = result;
++  if (result < 0)
++    {
++      g_prodtest.poisoned = true;
++      imxrt_netc_stop(priv);
++      imxrt_netc_switch_uninitialize();
++      priv->state = NETC_FAILED;
++    }
++
++  return result;
++}
++
++/** Called under net_lock by linkwork, including when a caller disappears. */
++static void imxrt_netc_prodtest_watchdog(struct imxrt_netc_s *priv)
++{
++  if (g_prodtest.priv == priv && (clock_t)(clock_systime_ticks() - g_prodtest.started) >= g_prodtest.duration)
++    {
++      int ret = prodtest_finish(false);
++      g_prodtest.ended = ret < 0 ? ret : -ETIMEDOUT;
++    }
++}
++
++int imxrt_netc_prodtest_begin(unsigned controller, unsigned port,
++                            unsigned lease_ms, uint32_t *token)
++{
++  struct imxrt_netc_s *priv;
++  int ret;
++
++  if (token == NULL || controller >= IMXRT_NETC_NENETC ||
++      lease_ms == 0 || lease_ms > 10000)
++    {
++      return -EINVAL;
++    }
++
++  *token = 0;
++  net_lock();
++  priv = &g_netc[controller];
++  if (g_prodtest.priv != NULL || g_prodtest.poisoned ||
++      priv->state != NETC_UP || priv->hw == NULL)
++    {
++      net_unlock();
++      return -EBUSY;
++    }
++
++  if (priv->hw->attachment != IMXRT_NETC_SWITCH ||
++      port >= priv->hw->portcount || !priv->config.ports[port].enabled ||
++      priv->config.ports[port].phy.iftype != PHY_TYPE_RGMII)
++    {
++      net_unlock();
++      return -ENOTSUP;
++    }
++
++  imxrt_netc_reclaim(&priv->lower);
++  if (priv->state != NETC_UP || priv->txclean != priv->txprod)
++    {
++      net_unlock();
++      return -EBUSY;
++    }
++
++  g_prodtest.priv = priv;
++  g_prodtest.owner = getpid();
++  g_prodtest.port = port;
++  g_prodtest.count = 0;
++  g_prodtest.mac_enabled = false;
++  g_prodtest.ended = OK;
++  g_prodtest.started = clock_systime_ticks();
++  g_prodtest.duration = MSEC2TICK(lease_ms);
++  if (++g_prodtest.generation == 0) { ++g_prodtest.generation; }
++  ret = prodtest_mdio(31, &g_prodtest.original_page, false);
++  g_prodtest.page = g_prodtest.original_page;
++  if (ret < 0)
++    {
++      g_prodtest.priv = NULL;
++      net_unlock();
++      return ret;
++    }
++
++  priv->diagnostic = true;
++  netdev_lower_carrier_off(&priv->lower);
++  ret = imxrt_netc_switch_prodtest(port, true);
++  if (ret < 0)
++    {
++      int restored = prodtest_finish(false);
++      net_unlock();
++      return restored < 0 ? restored : ret;
++    }
++
++  /* Drain normal RX only after the external ports/MAC can no longer feed it. */
++  priv->diagnostic_io = true;
++  for (unsigned i = 0; i < NETC_RX_SLOTS; ++i)
++    {
++      netpkt_t *packet = imxrt_netc_receive(&priv->lower);
++      if (packet == NULL) { break; }
++      netpkt_free(&priv->lower, packet, NETPKT_RX);
++    }
++
++  priv->diagnostic_io = false;
++  if (priv->state != NETC_UP)
++    {
++      int restored = prodtest_finish(false);
++      net_unlock();
++      return restored < 0 ? restored : -EIO;
++    }
++
++  priv->diagnostic_error = false;
++  for (unsigned i = 0; i < nitems(g_prodtest.mac_errors); ++i)
++    {
++      uintptr_t mac = IMXRT_NETC_SW_MAC(priv->hw->ports[port].reg_idx);
++      g_prodtest.mac_errors[i] = getreg32(mac + g_prodtest_error_offsets[i]);
++    }
++
++  *token = g_prodtest.generation;
++  net_unlock();
++  return OK;
++}
++
++int imxrt_netc_prodtest_read(uint32_t token, unsigned reg, uint16_t *value)
++{
++  int ret;
++  if (reg > 31 || value == NULL) { return -EINVAL; }
++  net_lock();
++  ret = prodtest_check(token);
++  if (ret == OK) { ret = prodtest_mdio(reg, value, false); }
++  net_unlock();
++  return ret;
++}
++
++int imxrt_netc_prodtest_write(uint32_t token, unsigned reg, uint16_t value)
++{
++  unsigned i;
++  int ret;
++  if (reg > 31) { return -EINVAL; }
++  net_lock();
++  ret = prodtest_check(token);
++  /* After the first frame starts, a PHY write could disturb live RGMII clocks. */
++  if (ret == OK && g_prodtest.mac_enabled) { ret = -EBUSY; }
++  if (ret == OK && reg != 31)
++    {
++      for (i = 0; i < g_prodtest.count; ++i)
++        {
++          if (g_prodtest.journal[i].page == g_prodtest.page &&
++              g_prodtest.journal[i].reg == reg) { break; }
++        }
++
++      if (i == g_prodtest.count)
++        {
++          if (i == nitems(g_prodtest.journal))
++            {
++              ret = -ENOSPC;
++            }
++          else
++            {
++              ret = prodtest_mdio(reg, &g_prodtest.journal[i].value, false);
++              if (ret == OK)
++                {
++                  g_prodtest.journal[i].page = g_prodtest.page;
++                  g_prodtest.journal[i].reg = reg;
++                  ++g_prodtest.count;
++                }
++            }
++        }
++    }
++
++  if (ret == OK)
++    {
++      ret = prodtest_mdio(reg, &value, true);
++      /* Even a failed page write can have reached the PHY. Abort on error. */
++      if (ret == OK && reg == 31) { g_prodtest.page = value; }
++    }
++
++  net_unlock();
++  return ret;
++}
++
++int imxrt_netc_prodtest_exchange(uint32_t token, const uint8_t *tx, uint8_t *rx,
++                               unsigned length, unsigned *received,
++                               unsigned timeout_ms)
++{
++  struct imxrt_netc_s *priv;
++  netpkt_t *packet;
++  unsigned actual;
++  int ret;
++  bool got = false;
++  clock_t started = clock_systime_ticks();
++
++  if (tx == NULL || rx == NULL || received == NULL ||
++      length < 60 || length > 1514 || timeout_ms == 0 || timeout_ms > 100)
++    {
++      return -EINVAL;
++    }
++
++  *received = 0;
++  net_lock();
++  ret = prodtest_check(token);
++  if (ret == OK) { ret = prodtest_mac_error(); }
++  if (ret < 0) { net_unlock(); return ret; }
++  priv = g_prodtest.priv;
++  if (!g_prodtest.mac_enabled)
++    {
++      unsigned port = priv->hw->ports[g_prodtest.port].reg_idx;
++      /* Caller has verified PHY readiness; RXC must be active for SSP changes. */
++      ret = imxrt_netc_port_mode(IMXRT_NETC_SW_PORT(port),
++                                 IMXRT_NETC_SW_MAC(port), PHY_TYPE_RGMII, 1000);
++      if (ret < 0) { net_unlock(); return ret; }
++      g_prodtest.mac_enabled = true;
++    }
++
++  packet = netpkt_alloc(&priv->lower, NETPKT_TX);
++  if (packet == NULL) { net_unlock(); return -ENOMEM; }
++  ret = netpkt_copyin(&priv->lower, packet, tx, length, 0);
++  if (ret == (int)length)
++    {
++      priv->diagnostic_io = true;
++      ret = imxrt_netc_transmit(&priv->lower, packet);
++      priv->diagnostic_io = false;
++    }
++  else
++    {
++      ret = ret < 0 ? ret : -EIO;
++    }
++
++  if (ret < 0) { netpkt_free(&priv->lower, packet, NETPKT_TX); }
++  net_unlock();
++  if (ret < 0) { return ret; }
++
++  do
++    {
++      net_lock();
++      ret = prodtest_check(token);
++      if (ret == OK)
++        {
++          imxrt_netc_reclaim(&priv->lower);
++          priv->diagnostic_io = true;
++          packet = got ? NULL : imxrt_netc_receive(&priv->lower);
++          priv->diagnostic_io = false;
++          if (packet != NULL)
++            {
++              actual = netpkt_getdatalen(&priv->lower, packet);
++              *received = actual;
++              ret = actual > length ? -EMSGSIZE :
++                netpkt_copyout(&priv->lower, rx, packet, actual, 0);
++              netpkt_free(&priv->lower, packet, NETPKT_RX);
++              ret = ret == (int)actual ? OK : ret < 0 ? ret : -EIO;
++              got = ret == OK;
++            }
++
++          if (ret == OK) { ret = prodtest_mac_error(); }
++          if (ret == OK && priv->diagnostic_error) { ret = -EIO; }
++          if (ret == OK && got && priv->txclean == priv->txprod)
++            {
++              net_unlock();
++              return OK;
++            }
++
++          if (priv->state != NETC_UP) { ret = -EIO; }
++        }
++
++      net_unlock();
++      if (ret < 0) { return ret; }
++      usleep(1000);
++    }
++  while ((clock_t)(clock_systime_ticks() - started) < MSEC2TICK(timeout_ms));
++
++  net_lock();
++  ret = -ETIMEDOUT;
++  if (g_prodtest.priv == priv && token == g_prodtest.generation)
++    {
++      int mac_error = prodtest_mac_error();
++      if (mac_error < 0) { ret = mac_error; }
++    }
++
++  net_unlock();
++  return ret;
++}
++
++int imxrt_netc_prodtest_end(uint32_t token, bool clean)
++{
++  int ret;
++  net_lock();
++  if (token == 0 || token != g_prodtest.generation ||
++      g_prodtest.owner != getpid())
++    {
++      ret = -ESTALE;
++    }
++  else
++    {
++      ret = g_prodtest.priv != NULL ? prodtest_finish(clean) : g_prodtest.ended;
++    }
++
++  net_unlock();
++  return ret;
++}
++#endif
+
+ #ifdef CONFIG_NET_MCASTGROUP
+ static int imxrt_netc_multicast(struct netdev_lowerhalf_s *lower,
+@@ -1003,6 +1486,10 @@
+   struct imxrt_netc_s *priv = (struct imxrt_netc_s *)lower;
+   struct mii_ioctl_data_s *req = (struct mii_ioctl_data_s *)arg;
+
++
++#ifdef CONFIG_IMXRT_NETC_PRODTEST
++  if (priv->diagnostic) { return -EBUSY; }
++#endif
+   if (priv->hw->attachment == IMXRT_NETC_SWITCH)
+     {
+       return imxrt_netc_switch_ioctl(cmd, arg);
+--- a/arch/arm/src/imxrt/imxrt_netc_priv.h
++++ b/arch/arm/src/imxrt/imxrt_netc_priv.h
+@@ -122,6 +122,10 @@
+ int imxrt_netc_switch_uninitialize(void);
+ int imxrt_netc_switch_cpu(bool enable, const uint8_t *mac);
+ int imxrt_netc_switch_link(uint8_t *linkmask);
++#ifdef CONFIG_IMXRT_NETC_PRODTEST
++int imxrt_netc_switch_phyaddr(unsigned port);
++int imxrt_netc_switch_prodtest(unsigned port, bool enable);
++#endif
+
+ #ifdef CONFIG_NETDEV_PHY_IOCTL
+ int imxrt_netc_switch_ioctl(int cmd, unsigned long arg);
+--- a/arch/arm/src/imxrt/imxrt_netc_switch.c
++++ b/arch/arm/src/imxrt/imxrt_netc_switch.c
+@@ -338,6 +338,110 @@
+   return ret;
+ }
+
++#ifdef CONFIG_IMXRT_NETC_PRODTEST
++/** Return the initialized port's resolved PHY address; network lock held. */
++int imxrt_netc_switch_phyaddr(unsigned port)
++{
++  if (g_switch.state != SWITCH_READY || port >= g_switch.hw->portcount)
++    {
++      return -ENODEV;
++    }
++
++  return g_switch.link[port].phyaddr;
++}
++
++/**
++ * Isolate CPU/one external port without modifying FDB entries; net_lock held.
++ * RM 53.4.6.5.38: MFO=1 forces flooding, MLO=1 disables learning. The default
++ * VLAN membership is CPU plus the test port, so ingress exclusion sends CPU
++ * frames externally and returning PHY frames to CPU. MAC LOOP_ENA stays clear.
++ * Leave the physical MAC stopped while the caller selects PHY loopback. The
++ * driver applies 1000/full at the first exchange, after PHY/RXC readiness.
++ * Snapshot before any write, including a failed MAC mode change. END verifies
++ * restored register values; the caller disables the whole path on failure.
++ */
++int imxrt_netc_switch_prodtest(unsigned port, bool enable)
++{
++  static bool active;
++  static uint32_t por[IMXRT_NETC_SW0_NPORTS + 1];
++  static uint32_t vf0;
++  static uint32_t vf2;
++  static uint32_t saved[5];
++  const uintptr_t mac = IMXRT_NETC_SW_MAC(port);
++  const uintptr_t regs[] = {PORTREG(port, NETC_PORT_PCR),
++    mac + NETC_MAC_IFMODE, mac + NETC_MAC_MAXFRM,
++    mac + NETC_MAC_MINFRM, mac + NETC_MAC_CMD};
++  int ret = OK;
++
++  if (g_switch.state != SWITCH_READY || port >= g_switch.hw->portcount ||
++      !g_switch.config->ports[port].enabled)
++    {
++      return -ENODEV;
++    }
++
++  if (enable)
++    {
++      if (active) { return -EBUSY; }
++      vf0 = getreg32(SWREG(NETC_SW_VFHTDECR0));
++      vf2 = getreg32(SWREG(NETC_SW_VFHTDECR2));
++      for (unsigned i = 0; i <= IMXRT_NETC_SW0_NPORTS; ++i)
++        {
++          por[i] = getreg32(PORTREG(i, NETC_PORT_POR));
++        }
++
++      for (unsigned i = 0; i < nitems(regs); ++i)
++        {
++          saved[i] = getreg32(regs[i]);
++        }
++
++      active = true;
++      ret = imxrt_netc_port_mode(PORTREG(port, 0), mac,
++                                 PHY_TYPE_RGMII, 0);
++      if (ret < 0) { return ret; }
++      for (unsigned i = 0; i < g_switch.hw->portcount; ++i)
++        {
++          modifyreg32(PORTREG(i, NETC_PORT_POR), 0, NETC_PORT_DISABLE);
++        }
++
++      putreg32((1u << port) | (1u << g_switch.hw->sw_cpu_port_reg_idx),
++               SWREG(NETC_SW_VFHTDECR0));
++      modifyreg32(SWREG(NETC_SW_VFHTDECR2), (3u << 27) | (7u << 24),
++                   (1u << 27) | (1u << 24));
++      /* RM PM_COMMAND_CONFIG[10] is MAC-local loopback, not PHY loopback. */
++      modifyreg32(mac + NETC_MAC_CMD, 1u << 10, 0);
++    }
++  else if (active)
++    {
++      ret = imxrt_netc_port_mode(PORTREG(port, 0), mac,
++                                 PHY_TYPE_RGMII, 0);
++      if (ret < 0) { return ret; }
++      for (unsigned i = 0; i < nitems(regs); ++i)
++        {
++          /* Restore command last, so IFMODE changes with TX/RX stopped. */
++          putreg32(saved[i], regs[i]);
++          if (getreg32(regs[i]) != saved[i]) { ret = -EIO; }
++        }
++
++      putreg32(vf0, SWREG(NETC_SW_VFHTDECR0));
++      putreg32(vf2, SWREG(NETC_SW_VFHTDECR2));
++      if (getreg32(SWREG(NETC_SW_VFHTDECR0)) != vf0 ||
++          getreg32(SWREG(NETC_SW_VFHTDECR2)) != vf2) { ret = -EIO; }
++      for (unsigned i = 0; i <= IMXRT_NETC_SW0_NPORTS; ++i)
++        {
++          putreg32(por[i], PORTREG(i, NETC_PORT_POR));
++          if (getreg32(PORTREG(i, NETC_PORT_POR)) != por[i])
++            {
++              ret = -EIO;
++            }
++        }
++
++      active = false;
++    }
++
++  return ret;
++}
++#endif
++
+ int imxrt_netc_switch_cpu(bool enable, const uint8_t *mac)
+ {
+   int ret;
+--- /dev/null
++++ b/include/nuttx/net/netc_prodtest.h
+@@ -0,0 +1,41 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#ifndef __INCLUDE_NUTTX_NET_NETC_PRODTEST_H
++#define __INCLUDE_NUTTX_NET_NETC_PRODTEST_H
++#include <stdbool.h>
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++/**
++ * Production-only paged Clause-22 diagnostic lease (currently EVK RGMII).
++ * PHY addressing comes from the initialized driver port, including address scans.
++ * BEGIN isolates a switch attachment and stops its MAC. The caller must set
++ * and verify PHY loopback/readiness before the first exchange, which applies
++ * MAC 1000/full and enables the data path. PHY writes then return EBUSY. Token is
++ * a generation, owned by the calling task. Other MDIO, up/down and stack TX/RX
++ * are excluded. Writes are journaled by Realtek page (register 31); END restores
++ * them and NETC state, stopping MAC before PHY restoration and restoring MAC
++ * interface configuration before re-enabling TX/RX. The link worker expires
++ * abandoned leases, so a deleted caller cannot leave loopback enabled
++ * indefinitely. Packet waits release the
++ * network lock; existing bounded register waits execute under it. The network
++ * lock protects every state/MMIO/DMA transition.
++ * On failed restoration, the network remains disabled and retest needs reboot.
++ * Raw lengths include Ethernet header and exclude FCS. No software TX tap is
++ * used. ENOSYS/ENOTSUP means no supported attachment, never a successful test.
++ * Exchange returns EILSEQ for new physical-MAC receive errors, or EIO for
++ * transmit errors/receive drops. Historical MAC counters are not cleared.
++ * These packet failures do not themselves make END restoration fail.
++ */
++int imxrt_netc_prodtest_begin(unsigned controller, unsigned port,
++                            unsigned lease_ms, uint32_t *token);
++int imxrt_netc_prodtest_read(uint32_t token, unsigned reg, uint16_t *value);
++int imxrt_netc_prodtest_write(uint32_t token, unsigned reg, uint16_t value);
++int imxrt_netc_prodtest_exchange(uint32_t token, const uint8_t *tx, uint8_t *rx,
++                               unsigned length, unsigned *received,
++                               unsigned timeout_ms);
++int imxrt_netc_prodtest_end(uint32_t token, bool clean);
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- a/drivers/net/phy/rtl8211f.c
++++ b/drivers/net/phy/rtl8211f.c
+@@ -73,6 +73,10 @@
+     }
+
+   ret = rtl8211f_phy_reset(desc, ops, mdio);
++  if (ret < 0)
++    {
++      goto out;
++    }
+
+   /* If PHY model is RTL8211F-VD, then RX&TX delays shall be set
+    * manually from registers, otherwise (RTL8211FDI) the delays

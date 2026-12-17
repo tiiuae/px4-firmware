@@ -190,6 +190,17 @@ int prodtest::rtc_set(uint32_t seconds, uint64_t deadline)
 	return rtc_error;
 }
 static uint64_t sdcard_deadline;
+static uint64_t phy_deadline;
+static const char *phy_status = "OK";
+prodtest::PhyReply prodtest::phy_request(int argc, char *argv[], uint64_t deadline)
+{
+	assert(argc >= 2 && strcmp(argv[1], "phy") == 0);
+	phy_deadline = deadline;
+	PhyReply reply;
+	reply.status = argc == 2 ? phy_status : "INVALID_COMMAND";
+	snprintf(reply.text, sizeof(reply.text), "ETH3:loop=PASS,restore=PASS;BIST,TDR=UNSUPPORTED");
+	return reply;
+}
 static const char *sdcard_status = "OK";
 prodtest::SdcardReply prodtest::sdcard_request(int argc, char *argv[], uint64_t deadline)
 {
@@ -647,6 +658,18 @@ int main(int argc, char *argv[])
 		return 0;
 	}
 #endif
+	if (argc > 1 && strcmp(argv[1], "phy") == 0) {
+		assert(invoke({"prodtest", "phy"}, 0).find("ETH3:loop=PASS") == 0);
+		assert(invoke({"prodtest", "phy", "extra"}, 1).find("ETH3:") == 0);
+		const std::vector<std::string> request {"prodtest", "phy", "--request-id", "002a", "--timeout-ms", "10000"};
+		assert(invoke(request, 0).find("\"status\":\"OK\"") != std::string::npos && phy_deadline > fixture_now);
+		phy_status = "PHY_FAILED";
+		assert(invoke(request, 1).find("\"status\":\"PHY_FAILED\"") != std::string::npos);
+		phy_status = "PHY_NOT_IMPLEMENTED";
+		assert(invoke(request, 1).find("\"output\":null,\"message\":") != std::string::npos);
+		assert(guid_calls == 0);
+		return 0;
+	}
 	if (argc > 1 && strcmp(argv[1], "reversetext") == 0) {
 		assert(invoke({"prodtest", "reversetext", "ABC123"}, 0) == "321CBA\n");
 		assert(invoke({"prodtest", "reversetext", "x"}, 0) == "x\n");

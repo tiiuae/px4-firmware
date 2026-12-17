@@ -264,6 +264,18 @@ class StationTests(unittest.TestCase):
         with state.station_lock(self.directory / "uut.lock"):
             pass
 
+    def test_phy_preserves_configured_transport_and_response_margin(self):
+        for transport in ("usb", "udp"):
+            for margin in (500, 2500):
+                with self.subTest(transport=transport, margin=margin), tempfile.TemporaryDirectory() as directory:
+                    config = {"transport": transport, "exec_timeout_ms": 10000,
+                              "response_margin_ms": margin, "state_dir": directory}
+                    with patch.object(uut, "load_config", return_value=config), \
+                         patch.object(uut, "exchange", return_value="done") as exchange:
+                        self.assertEqual(uut.run("prodtest phy", "/unused", uut.Diagnostics()), "done")
+                        self.assertEqual(exchange.call_args.args[1]["transport"], transport)
+                        self.assertEqual(exchange.call_args.args[1]["response_margin_ms"], margin)
+
     def test_timeout_override_sets_wire_and_response_deadline_without_saving(self):
         original = self.config.read_bytes()
         base = self.fake(frame() + "saluki>")
