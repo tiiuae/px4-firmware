@@ -64,8 +64,15 @@ protected:
 
 	PublicationBase(ORB_ID id) : _orb_id(id) {}
 
-	// Single-instance publishers share the node, so destruction must not unadvertise it.
-	~PublicationBase() = default;
+	~PublicationBase()
+	{
+		if (_handle != nullptr) {
+			// don't automatically unadvertise queued publications (eg vehicle_command)
+			if (Manager::orb_get_queue_size(_handle) == 1) {
+				unadvertise();
+			}
+		}
+	}
 
 	// type-independent publish; data points to a message of the topic's type
 	bool publish(const void *data);
