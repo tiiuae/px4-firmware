@@ -68,6 +68,7 @@ static constexpr uint32_t ACCEL_ODR = 2000;
 
 // HAODR mode-1 ODR codes (written to CTRL1/CTRL2 [3:0])
 static constexpr uint8_t HAODR_MODE1_ODR_2000HZ = 0x0A;
+static constexpr uint8_t ODR_AND_OP_MODE_MASK = 0x7F; // CTRL1 and CTRL2 bits [6:0]
 
 enum class Register : uint8_t {
 	IF_CFG           = 0x03, // Interrupt polarity and output mode
@@ -146,6 +147,7 @@ enum CTRL4_BIT : uint8_t {
 // CTRL6 — Gyroscope full-scale
 enum CTRL6_BIT : uint8_t {
 	// FS_G [3:0]
+	FS_G_MASK           = 0x0F, // Includes the required bit 3 on DSK320X
 	FS_G_2000DPS        = 0x04, // ±2000 dps (16X / 32X)
 	FS_G_2000DPS_DSK320X = 0x0C, // ±2000 dps with bit3=1 for DSK320X (0x04 | Bit3)
 };
@@ -156,10 +158,12 @@ enum CTRL8_BIT : uint8_t {
 	//   16X / DSK320X = 0 (value OR'd with FS_XL)
 	//   32X = 1 (must be preserved)
 	// FS_XL [1:0] in bits [1:0]
+	FS_XL_AND_BIT2_MASK = 0x07,
 	FS_XL_16G          = 0x03, // ±16 g for 16X / DSK320X (bit2=0)
 	FS_XL_16G_DSV32X   = 0x06, // ±16 g for 32X (bit2=1, FS_XL=10)
 
 	// HP_LPF2_XL_BW [2:0] in bits [7:5] — when LPF2 enabled via CTRL9
+	LPF2_BW_MASK      = 0xE0,
 	LPF2_BW_ODR_DIV_10 = Bit5, // 0x20 → ODR/10
 };
 
@@ -179,12 +183,14 @@ enum STATUS_REG_BIT : uint8_t {
 enum FIFO_CTRL3_BIT : uint8_t {
 	// BDR_GY [3:0] in bits [7:4], BDR_XL [3:0] in bits [3:0]
 	// Set both to HAODR mode-1 code = 0x0A
+	BDR_MASK     = 0xFF,
 	BDR_XL_HAODR = HAODR_MODE1_ODR_2000HZ,
 	BDR_GY_HAODR = HAODR_MODE1_ODR_2000HZ << 4,
 };
 
 // FIFO_CTRL4 — FIFO mode
 enum FIFO_CTRL4_BIT : uint8_t {
+	FIFO_MODE_MASK       = 0x07,
 	FIFO_MODE_BYPASS     = 0x00,
 	FIFO_MODE_CONTINUOUS = 0x06, // Continuous mode
 };
@@ -199,6 +205,7 @@ enum FIFO_STATUS2_BIT : uint8_t {
 
 // HAODR_CFG
 enum HAODR_CFG_BIT : uint8_t {
+	HAODR_SEL_MASK = 0x03,
 	HAODR_MODE1 = 0x01, // Enable HAODR mode-1
 };
 

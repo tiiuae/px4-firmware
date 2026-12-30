@@ -365,14 +365,17 @@ void LSM6DSV::UpdateVariantRegisterConfig()
 {
 	for (auto &r : _register_cfg) {
 		if (r.reg == Register::CTRL6) {
-			r.set_bits = (_device_variant == DeviceVariant::LSM6DSK320X)
-				     ? CTRL6_BIT::FS_G_2000DPS_DSK320X
-				     : CTRL6_BIT::FS_G_2000DPS;
+			const uint8_t full_scale = (_device_variant == DeviceVariant::LSM6DSK320X)
+						   ? CTRL6_BIT::FS_G_2000DPS_DSK320X
+						   : CTRL6_BIT::FS_G_2000DPS;
+			r = Encoded(r.reg, full_scale, CTRL6_BIT::FS_G_MASK);
 
 		} else if (r.reg == Register::CTRL8) {
-			r.set_bits = (_device_variant == DeviceVariant::LSM6DSV32X)
-				     ? static_cast<uint8_t>(CTRL8_BIT::FS_XL_16G_DSV32X | CTRL8_BIT::LPF2_BW_ODR_DIV_10)
-				     : static_cast<uint8_t>(CTRL8_BIT::FS_XL_16G | CTRL8_BIT::LPF2_BW_ODR_DIV_10);
+			const uint8_t full_scale = (_device_variant == DeviceVariant::LSM6DSV32X)
+						   ? CTRL8_BIT::FS_XL_16G_DSV32X
+						   : CTRL8_BIT::FS_XL_16G;
+			r = Encoded(r.reg, full_scale | CTRL8_BIT::LPF2_BW_ODR_DIV_10,
+				    CTRL8_BIT::FS_XL_AND_BIT2_MASK | CTRL8_BIT::LPF2_BW_MASK);
 		}
 	}
 }

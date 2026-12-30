@@ -82,6 +82,11 @@ private:
 		uint8_t clear_bits{0};
 	};
 
+	static constexpr register_config_t Encoded(Register reg, uint8_t value, uint8_t mask)
+	{
+		return {reg, value, static_cast<uint8_t>(mask & ~value)};
+	}
+
 	int probe() override;
 
 	bool Reset();
@@ -147,21 +152,19 @@ private:
 	uint8_t _checked_register{0};
 	static constexpr uint8_t size_register_cfg{12};
 	register_config_t _register_cfg[size_register_cfg] {
-		// Register                | Set bits                                              | Clear bits
-		{ Register::CTRL3,          CTRL3_BIT::BDU | CTRL3_BIT::IF_INC,                     CTRL3_BIT::SW_RESET },
-		{ Register::HAODR_CFG,      HAODR_CFG_BIT::HAODR_MODE1,                             0 },
-		{ Register::CTRL1,          HAODR_MODE1_ODR_2000HZ | CTRL1_BIT::CTRL1_MODE_HAODR,    0 },
-		{ Register::CTRL2,          HAODR_MODE1_ODR_2000HZ | CTRL2_BIT::CTRL2_MODE_HAODR,    0 },
-		{ Register::CTRL6,          CTRL6_BIT::FS_G_2000DPS,                                 0 },
-		{ Register::CTRL8,          CTRL8_BIT::FS_XL_16G | CTRL8_BIT::LPF2_BW_ODR_DIV_10,   0 },
-		{ Register::CTRL9,          CTRL9_BIT::LPF2_XL_EN,                                   0 },
-		{
-			Register::FIFO_CTRL3,     static_cast<uint8_t>(FIFO_CTRL3_BIT::BDR_GY_HAODR) |
-			static_cast<uint8_t>(FIFO_CTRL3_BIT::BDR_XL_HAODR),      0
-		},
-		{ Register::FIFO_CTRL4,     FIFO_CTRL4_BIT::FIFO_MODE_CONTINUOUS,                    0 },
-		{ Register::INT1_CTRL,      INT1_CTRL_BIT::INT1_FIFO_TH,                             0 },
-		{ Register::CTRL4,          CTRL4_BIT::DRDY_PULSED,                                  0 },
-		{ Register::FIFO_CTRL1,     0, 0 }, // WTM[7:0] set at runtime by ConfigureFIFOWatermark()
+		// Register                    Set bits                                                     Clear bits (or field mask)
+		{ Register::CTRL3,             CTRL3_BIT::BDU | CTRL3_BIT::IF_INC,                          CTRL3_BIT::SW_RESET },
+		Encoded(Register::HAODR_CFG,   HAODR_CFG_BIT::HAODR_MODE1,                                  HAODR_CFG_BIT::HAODR_SEL_MASK),
+		Encoded(Register::CTRL1,       HAODR_MODE1_ODR_2000HZ | CTRL1_BIT::CTRL1_MODE_HAODR,        ODR_AND_OP_MODE_MASK),
+		Encoded(Register::CTRL2,       HAODR_MODE1_ODR_2000HZ | CTRL2_BIT::CTRL2_MODE_HAODR,        ODR_AND_OP_MODE_MASK),
+		Encoded(Register::CTRL6,       CTRL6_BIT::FS_G_2000DPS,                                     CTRL6_BIT::FS_G_MASK),
+		Encoded(Register::CTRL8,       CTRL8_BIT::FS_XL_16G | CTRL8_BIT::LPF2_BW_ODR_DIV_10,        CTRL8_BIT::FS_XL_AND_BIT2_MASK |
+			CTRL8_BIT::LPF2_BW_MASK),
+		{ Register::CTRL9,             CTRL9_BIT::LPF2_XL_EN,                                       0 },
+		Encoded(Register::FIFO_CTRL3,  FIFO_CTRL3_BIT::BDR_GY_HAODR | FIFO_CTRL3_BIT::BDR_XL_HAODR, FIFO_CTRL3_BIT::BDR_MASK),
+		Encoded(Register::FIFO_CTRL4,  FIFO_CTRL4_BIT::FIFO_MODE_CONTINUOUS,                        FIFO_CTRL4_BIT::FIFO_MODE_MASK),
+		{ Register::INT1_CTRL,         INT1_CTRL_BIT::INT1_FIFO_TH,                                 0 },
+		{ Register::CTRL4,             CTRL4_BIT::DRDY_PULSED,                                      0 },
+		{ Register::FIFO_CTRL1,        0,                                                           0 }, // Set at runtime
 	};
 };
