@@ -43,10 +43,7 @@ public:
 	uint16_t input{0};
 
 	CallbackHandler(orb_id_t id) : uORB::SubscriptionCallback(id) {}
-	virtual ~CallbackHandler()
-	{
-		unregisterCallback();
-	}
+	virtual ~CallbackHandler() {}
 
 	void call(unsigned generation) override
 	{

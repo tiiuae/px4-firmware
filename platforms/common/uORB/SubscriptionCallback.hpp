@@ -66,8 +66,6 @@ public:
 	{
 	}
 
-	// A publisher calls call() until the callback is unregistered, and by the time this runs the subclass
-	// that implements it is gone. Subclasses must unregister in their own destructor.
 	virtual ~SubscriptionCallback()
 	{
 		unregisterCallback();
@@ -140,10 +138,7 @@ public:
 	{
 	}
 
-	virtual ~SubscriptionCallbackWorkItem()
-	{
-		unregisterCallback();
-	}
+	virtual ~SubscriptionCallbackWorkItem() = default;
 
 	void call(unsigned generation) override
 	{
