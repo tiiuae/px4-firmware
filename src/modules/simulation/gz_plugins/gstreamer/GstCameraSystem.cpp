@@ -58,6 +58,10 @@ GstCameraSystem::GstCameraSystem()
 		_udpHost = "127.0.0.1";
 	}
 
+	if (const char *camera = std::getenv("PX4_VIDEO_CAMERA")) {
+		_cameraName = camera;
+	}
+
 	// Initialize gstreamer
 	static bool gstInitialized = false;
 
@@ -184,6 +188,11 @@ void GstCameraSystem::PostUpdate(const gz::sim::UpdateInfo &_info,
 	const gz::sim::components::ParentEntity * parent) -> bool {
 		if (_streams.count(entity))
 		{
+			return true;
+		}
+
+		// If PX4_VIDEO_CAMERA defined, skip other cameras
+		if (!_cameraName.empty() && sensorName->Data() != _cameraName) {
 			return true;
 		}
 

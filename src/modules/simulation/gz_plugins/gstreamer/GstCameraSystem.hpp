@@ -136,6 +136,7 @@ private:
 				const gz::sim::components::ParentEntity *parent);
 	// Configuration
 	std::string _worldName;
+	std::string _cameraName;
 	std::string _udpHost;
 	int _baseUdpPort = 5600;
 	bool _useRtmp {};
